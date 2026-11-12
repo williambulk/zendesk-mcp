@@ -82,7 +82,10 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
       const url = String(input);
       requestedUrls.push(url);
 
-      if (url === "https://acme.zendesk.com/api/v2/tickets/12345.json") {
+      if (
+        url === "https://acme.zendesk.com/api/v2/tickets/12345.json" ||
+        url === "https://acme.zendesk.com/api/v2/tickets/12345.json?include=users"
+      ) {
         return new Response(
           JSON.stringify({
             ticket: {
@@ -91,9 +94,13 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
               status: "open",
               priority: "high",
               type: "incident",
+              recipient: "support@acme.com",
               requester_id: 501,
               submitter_id: 501,
               assignee_id: 777,
+              collaborator_ids: [601],
+              email_cc_ids: [601],
+              follower_ids: [],
               organization_id: 88,
               group_id: 12,
               created_at: "2026-11-10T14:20:00Z",
@@ -105,6 +112,20 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
                 { id: 360022, value: "fw_2.4.1" },
               ],
             },
+            users: [
+              {
+                id: 501,
+                name: "Alice Operator",
+                email: "alice@acme.com",
+                role: "end-user",
+              },
+              {
+                id: 601,
+                name: "Bob Supervisor",
+                email: "bob@acme.com",
+                role: "end-user",
+              },
+            ],
           }),
           {
             status: 200,
@@ -143,6 +164,21 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
         result.ticket.subject,
         "Production PLC connectivity drop on Line 4"
       );
+      assert.equal(result.ticket.recipient, "support@acme.com");
+      assert.equal(result.ticket.requester?.name, "Alice Operator");
+      assert.equal(result.ticket.requester?.email, "alice@acme.com");
+      assert.deepEqual(result.ticket.email_ccs, [
+        {
+          id: 601,
+          name: "Bob Supervisor",
+          email: "bob@acme.com",
+          role: "end-user",
+        },
+      ]);
+      assert.deepEqual(result.ticket.recipients?.public_reply_will_notify, [
+        "Alice Operator <alice@acme.com> (Requester)",
+        "Bob Supervisor <bob@acme.com> (CC)",
+      ]);
       assert.equal(result.ticket.created_at, "2026-11-10T14:20:00Z");
       assert.deepEqual(result.ticket.custom_fields, [
         { id: 360011, value: "plant_north", label: "Facility Location" },
@@ -357,7 +393,10 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
         );
       }
 
-      if (url === "https://acme.zendesk.com/api/v2/tickets/12345.json") {
+      if (
+        url === "https://acme.zendesk.com/api/v2/tickets/12345.json" ||
+        url === "https://acme.zendesk.com/api/v2/tickets/12345.json?include=users"
+      ) {
         ticketAttempts += 1;
         const authHeader = (init?.headers as Record<string, string>)?.[
           "Authorization"
@@ -397,19 +436,19 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
         );
       }
 
-      if (url === "https://acme.zendesk.com/api/v2/tickets/99999.json") {
+      if (url.startsWith("https://acme.zendesk.com/api/v2/tickets/99999.json")) {
         return new Response(JSON.stringify({ error: "RecordNotFound" }), {
           status: 404,
         });
       }
 
-      if (url === "https://acme.zendesk.com/api/v2/tickets/88888.json") {
+      if (url.startsWith("https://acme.zendesk.com/api/v2/tickets/88888.json")) {
         return new Response(JSON.stringify({ error: "Forbidden" }), {
           status: 403,
         });
       }
 
-      if (url === "https://acme.zendesk.com/api/v2/tickets/77777.json") {
+      if (url.startsWith("https://acme.zendesk.com/api/v2/tickets/77777.json")) {
         return new Response(JSON.stringify({ error: "Rate limit too high" }), {
           status: 429,
           headers: { "Retry-After": "120" },
@@ -465,7 +504,10 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
 
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
-      assert.equal(url, "https://acme.zendesk.com/api/v2/tickets/12345.json");
+      assert.equal(
+        url,
+        "https://acme.zendesk.com/api/v2/tickets/12345.json?include=users"
+      );
       calls += 1;
       if (calls === 1) {
         const err = new TypeError("fetch failed");
@@ -501,6 +543,42 @@ describe("ZendeskApiClient — Read Tools, Pagination, Rate Limits & Error Handl
       assert.equal(res.ticket.subject, "Recovered after transient fetch error");
       assert.equal(calls, 2);
       assert.deepEqual(sleepCalls, [500]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("retrieves user identity and exposes outgoing signature", async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === "https://acme.zendesk.com/api/v2/users/me.json") {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: 991,
+              name: "Agent William",
+              email: "william@acme.com",
+              role: "admin",
+              signature: "Best regards,\nWilliam\nAcme Support",
+              active: true,
+              verified: true,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const env = await createTestClientEnv(mockFetch);
+    try {
+      const res = await env.client.getUser("me");
+      assert.equal(res.user.id, 991);
+      assert.equal(res.user.name, "Agent William");
+      assert.equal(
+        res.user.signature,
+        "Best regards,\nWilliam\nAcme Support"
+      );
     } finally {
       env.cleanup();
     }

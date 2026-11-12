@@ -28,11 +28,22 @@ export const updateTicketSchema = z.strictObject({
   fields: ticketFieldsSchema,
 });
 export const replyTicketSchema = z.strictObject({
-  ticket_id: ticketIdSchema,
-  updated_stamp: stampSchema,
-  body: z.string().trim().min(1).max(16000),
+  ticket_id: ticketIdSchema.describe("Positive integer ticket ID (e.g. 12345) or exact ticket URL."),
+  updated_stamp: stampSchema.describe("Exact updated_at from the ticket you reviewed. A newer update causes a conflict; review it before trying again."),
+  body: z.string().trim().min(1).max(16000).describe("Comment text to post."),
   visibility: z.enum(["public", "internal"]).describe("Public replies may email the requester and CCs. Internal notes are visible to agents."),
-  status: z.enum(["open", "pending", "hold", "solved"]).optional(),
+  status: z.enum(["open", "pending", "hold", "solved"]).optional().describe("Optional new status for the ticket."),
+  include_signature: z.boolean().optional().default(false).describe("If true and the agent has a signature configured that is not already at the end of the body, appends the agent's signature to the comment body before posting."),
 });
-export type TicketUpdateInput = z.infer<typeof updateTicketSchema>;
-export type TicketReplyInput = z.infer<typeof replyTicketSchema>;
+
+export const previewReplyTicketSchema = z.strictObject({
+  ticket_id: ticketIdSchema.describe("Positive integer ticket ID (e.g. 12345) or exact https://{subdomain}.zendesk.com/agent/tickets/{id} URL."),
+  body: z.string().trim().min(1).max(16000).describe("Proposed reply or note body."),
+  visibility: z.enum(["public", "internal"]).default("public").describe("Whether the reply is 'public' (customer and CCs emailed) or 'internal' (private note visible only to agents)."),
+  include_signature: z.boolean().optional().default(true).describe("Whether to include the agent's signature in the rendered preview. (Zendesk API does not auto-append agent signatures to API comments unless present in the comment body)."),
+  status: z.enum(["open", "pending", "hold", "solved"]).optional().describe("Optional proposed status to transition the ticket to."),
+});
+
+export type TicketUpdateInput = z.input<typeof updateTicketSchema>;
+export type TicketReplyInput = z.input<typeof replyTicketSchema>;
+export type TicketPreviewReplyInput = z.input<typeof previewReplyTicketSchema>;

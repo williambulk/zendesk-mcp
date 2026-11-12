@@ -18,9 +18,30 @@ async function setup(run: (client: ZendeskApiClient, config: ReturnType<typeof l
   const config = loadConfig({ subdomain: "acme", oauthClientId: "test", tokenFilePath: path.join(dir, "tokens.json"), oauthScopes: ["read", "tickets:write"], enableWrites: true, logLevel: "silent" });
   await saveTokenSetAtomically(config.tokenFilePath, { access_token: "test", token_type: "bearer", scope: "read tickets:write", obtained_at: Date.now(), expires_at: Date.now()+3600_000, subdomain: "acme", grant_type: "authorization_code" });
   const calls: Array<{method: string; body: any}> = [];
-  const fetchFn: typeof fetch = async (_, init) => {
+  const fetchFn: typeof fetch = async (url, init) => {
     calls.push({method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null});
-    if (init?.method === "GET") return Response.json({user: {id: 777, name: "William", role: "admin"}});
+    if (init?.method === "GET") {
+      const urlStr = String(url);
+      if (urlStr.includes("/api/v2/tickets/")) {
+        return Response.json({
+          ticket: {
+            id: 123,
+            subject: "Printer on fire",
+            status: "open",
+            updated_at: stamp,
+            recipient: "help@acme.com",
+            requester_id: 101,
+            email_cc_ids: [202],
+            collaborator_ids: [202],
+          },
+          users: [
+            { id: 101, name: "Alice Customer", email: "alice@example.com" },
+            { id: 202, name: "Bob CC", email: "bob@example.com" },
+          ],
+        });
+      }
+      return Response.json({user: {id: 777, name: "William", role: "admin", signature: "-- \nWilliam Support"}});
+    }
     if (response === "timeout") throw new Error("timeout");
     return Response.json({ticket: {id: 123, updated_at: stamp, status: "open"}, audit: {id: 456}}, {status: response});
   };
@@ -76,6 +97,77 @@ for (const failure of [409, 429, 500, "timeout"] as const) it(`never retries a w
   }, failure);
 });
 
+it("renders preview with CCs, reply recipients, signature, and ready_to_send payload", async () => {
+  await setup(async (client) => {
+    const preview = await client.previewTicketReply({
+      ticket_id: 123,
+      body: "We have dispatched a technician.",
+      visibility: "public",
+      include_signature: true,
+      status: "pending",
+    });
+
+    assert.equal(preview.ticket_id, 123);
+    assert.equal(preview.ticket_subject, "Printer on fire");
+    assert.equal(preview.visibility, "public");
+    assert.equal(preview.proposed_status, "pending");
+    assert.equal(preview.current_ticket_updated_at, stamp);
+    assert.equal(preview.recipients.to?.name, "Alice Customer");
+    assert.equal(preview.recipients.to?.email, "alice@example.com");
+    assert.equal(preview.recipients.ccs[0]?.name, "Bob CC");
+    assert.equal(preview.recipients.ccs[0]?.email, "bob@example.com");
+    assert.deepEqual(preview.recipients.public_reply_will_notify, [
+      "Alice Customer <alice@example.com> (Requester)",
+      "Bob CC <bob@example.com> (CC)",
+    ]);
+    assert.equal(preview.signature.configured, true);
+    assert.equal(preview.signature.signature_text, "-- \nWilliam Support");
+    assert.equal(
+      preview.rendered.full_message,
+      "We have dispatched a technician.\n\n-- \nWilliam Support"
+    );
+    assert.deepEqual(preview.ready_to_send, {
+      tool: "zendesk_reply_ticket",
+      parameters: {
+        ticket_id: 123,
+        updated_stamp: stamp,
+        body: "We have dispatched a technician.\n\n-- \nWilliam Support",
+        visibility: "public",
+        status: "pending",
+      },
+    });
+
+    // Internal note preview shows no notifications sent
+    const internalPreview = await client.previewTicketReply({
+      ticket_id: 123,
+      body: "Internal triage note",
+      visibility: "internal",
+    });
+    assert.match(
+      internalPreview.recipients.public_reply_will_notify[0],
+      /None.*internal/
+    );
+  });
+});
+
+it("appends agent signature to comment body when include_signature is true", async () => {
+  await setup(async (client, _, calls) => {
+    await client.replyTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      body: "Your order is on the way.",
+      visibility: "public",
+      include_signature: true,
+    });
+    const putCall = calls.find((c) => c.method === "PUT");
+    assert.ok(putCall);
+    assert.equal(
+      putCall.body.ticket.comment.body,
+      "Your order is on the way.\n\n-- \nWilliam Support"
+    );
+  });
+});
+
 it("registers write tools with mutation annotations and executes validated calls over MCP", async () => {
   await setup(async (api, config, calls) => {
     const server = createZendeskMcpServer({config, client:api, logger:new SafeLogger({level:"silent"})});
@@ -87,8 +179,26 @@ it("registers write tools with mutation annotations and executes validated calls
       const writes=tools.filter(t=>["zendesk_reply_ticket","zendesk_update_ticket_fields"].includes(t.name));
       assert.equal(writes.length,2);
       for (const tool of writes) {assert.equal(tool.annotations?.readOnlyHint,false);assert.equal(tool.annotations?.idempotentHint,false);}
+
+      // Preview tool is registered as a read-only companion tool
+      const previewTool = tools.find((t) => t.name === "zendesk_preview_ticket_reply");
+      assert.ok(previewTool);
+      assert.equal(previewTool.annotations?.readOnlyHint, true);
+
+      const previewRes = await client.callTool({
+        name: "zendesk_preview_ticket_reply",
+        arguments: {
+          ticket_id: 123,
+          body: "Testing MCP preview",
+          visibility: "public",
+        },
+      });
+      assert.ok(!previewRes.isError);
+      assert.match(String((previewRes.content as any)[0].text), /Alice Customer/);
+      assert.match(String((previewRes.content as any)[0].text), /Bob CC/);
+
       const bad = await client.callTool({name:"zendesk_reply_ticket",arguments:{ticket_id:123,updated_stamp:stamp,body:"missing visibility"}});
-      assert.equal(bad.isError,true); assert.equal(calls.length,0);
+      assert.equal(bad.isError,true); assert.equal(calls.filter(c => c.method === "PUT").length,0);
       const good=await client.callTool({name:"zendesk_reply_ticket",arguments:{ticket_id:123,updated_stamp:stamp,body:"Reply",visibility:"public"}});
       assert.ok(!good.isError); assert.equal(calls.filter(c=>c.method==="PUT").length,1);
     } finally {await client.close(); await server.close();}

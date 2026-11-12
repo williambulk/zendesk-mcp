@@ -8,7 +8,14 @@ import {
 } from "./errors.js";
 import { SafeLogger } from "./logger.js";
 import { ZendeskOAuthManager } from "./oauth.js";
-import { updateTicketSchema, replyTicketSchema, TicketUpdateInput, TicketReplyInput } from "./ticket-inputs.js";
+import {
+  updateTicketSchema,
+  replyTicketSchema,
+  previewReplyTicketSchema,
+  TicketUpdateInput,
+  TicketReplyInput,
+  TicketPreviewReplyInput,
+} from "./ticket-inputs.js";
 import { downloadAttachment, MAX_ATTACHMENT_BYTES } from "./attachment-reader.js";
 import {
   boundPlainText,
@@ -102,6 +109,21 @@ export interface NormalizedCustomField {
   label?: string;
 }
 
+export interface TicketUserSummary {
+  id: number;
+  name?: string;
+  email?: string | null;
+  role?: string | null;
+}
+
+export interface TicketRecipientsSummary {
+  to: TicketUserSummary | null;
+  ccs: TicketUserSummary[];
+  followers: TicketUserSummary[];
+  original_recipient_address: string | null;
+  public_reply_will_notify: string[];
+}
+
 export interface NormalizedTicketResult {
   ticket: {
     id: number;
@@ -111,9 +133,17 @@ export interface NormalizedTicketResult {
     status: string;
     priority: string | null;
     type: string | null;
+    recipient: string | null;
     requester_id: number | null;
     submitter_id: number | null;
     assignee_id: number | null;
+    collaborator_ids: number[];
+    email_cc_ids: number[];
+    follower_ids: number[];
+    requester?: TicketUserSummary | null;
+    email_ccs?: TicketUserSummary[];
+    collaborators?: TicketUserSummary[];
+    recipients?: TicketRecipientsSummary;
     organization_id: number | null;
     group_id: number | null;
     created_at: string;
@@ -215,8 +245,54 @@ export interface NormalizedUserResult {
     default_group_id: number | null;
     time_zone: string | null;
     locale: string | null;
+    signature: string | null;
     created_at: string | null;
     updated_at: string | null;
+  };
+  fetch_time: string;
+  rate_limit?: RateLimitMetadata;
+}
+
+export interface NormalizedReplyPreviewResult {
+  ticket_id: number;
+  ticket_subject: string;
+  visibility: "public" | "internal";
+  current_ticket_status: string;
+  proposed_status?: string;
+  current_ticket_updated_at: string;
+  recipients: {
+    to: TicketUserSummary | null;
+    ccs: TicketUserSummary[];
+    original_recipient_address: string | null;
+    public_reply_will_notify: string[];
+    summary: string;
+  };
+  agent: {
+    id: number;
+    name: string;
+    email: string | null;
+    signature: string | null;
+  };
+  signature: {
+    configured: boolean;
+    signature_text: string | null;
+    included_in_rendered_body: boolean;
+    zendesk_api_note: string;
+  };
+  rendered: {
+    body_only: string;
+    signature: string | null;
+    full_message: string;
+  };
+  ready_to_send: {
+    tool: "zendesk_reply_ticket";
+    parameters: {
+      ticket_id: number;
+      updated_stamp: string;
+      body: string;
+      visibility: "public" | "internal";
+      status?: "open" | "pending" | "hold" | "solved";
+    };
   };
   fetch_time: string;
   rate_limit?: RateLimitMetadata;
@@ -300,14 +376,133 @@ export class ZendeskApiClient {
     return this.putTicket(args.ticket_id, { ...args.fields, safe_update: true, updated_stamp: args.updated_stamp });
   }
 
+  public async previewTicketReply(
+    input: TicketPreviewReplyInput
+  ): Promise<NormalizedReplyPreviewResult> {
+    const args = previewReplyTicketSchema.parse(input);
+    const id = parseTicketIdentifier(args.ticket_id, this.config.subdomain);
+
+    const ticketResult = await this.getTicket(id);
+    const ticket = ticketResult.ticket;
+
+    let agentUser: NormalizedUserResult["user"] | null = null;
+    try {
+      const userRes = await this.getUser("me");
+      agentUser = userRes.user;
+    } catch {
+      // If user tool / scope fails, fallback to unnamed agent
+      agentUser = {
+        id: 0,
+        name: "Authenticated Agent",
+        email: null,
+        role: "agent",
+        active: true,
+        verified: true,
+        organization_id: null,
+        default_group_id: null,
+        time_zone: null,
+        locale: null,
+        signature: null,
+        created_at: null,
+        updated_at: null,
+      };
+    }
+
+    const agentSignature = agentUser.signature?.trim() || null;
+    const shouldIncludeSignature =
+      args.include_signature !== false && Boolean(agentSignature);
+
+    let renderedBodyWithSignature = args.body.trim();
+    if (shouldIncludeSignature && agentSignature) {
+      if (!renderedBodyWithSignature.endsWith(agentSignature)) {
+        renderedBodyWithSignature = `${renderedBodyWithSignature}\n\n${agentSignature}`;
+      }
+    }
+
+    const isPublic = args.visibility === "public";
+    const recipientsSummary = ticket.recipients;
+
+    const publicReplyWillNotify = isPublic
+      ? recipientsSummary?.public_reply_will_notify ?? []
+      : [
+          "(None: internal private note is visible only to agents and will NOT email the customer or CCs)",
+        ];
+
+    const summaryText = isPublic
+      ? publicReplyWillNotify.length > 0
+        ? `Public reply will email: ${publicReplyWillNotify.join(", ")}`
+        : "Public reply (no external recipients or CCs found on ticket)"
+      : "Internal private note (no emails will be sent)";
+
+    return {
+      ticket_id: ticket.id,
+      ticket_subject: ticket.subject,
+      visibility: args.visibility,
+      current_ticket_status: ticket.status,
+      ...(args.status ? { proposed_status: args.status } : {}),
+      current_ticket_updated_at: ticket.updated_at,
+      recipients: {
+        to: recipientsSummary?.to ?? null,
+        ccs: recipientsSummary?.ccs ?? [],
+        original_recipient_address: ticket.recipient,
+        public_reply_will_notify: publicReplyWillNotify,
+        summary: summaryText,
+      },
+      agent: {
+        id: agentUser.id,
+        name: agentUser.name,
+        email: agentUser.email,
+        signature: agentSignature,
+      },
+      signature: {
+        configured: Boolean(agentSignature),
+        signature_text: agentSignature,
+        included_in_rendered_body: shouldIncludeSignature,
+        zendesk_api_note:
+          "Zendesk API does not automatically append user profile signatures to comments created via API. To include the signature in the actual ticket comment, pass the full rendered message (or pass include_signature: true to zendesk_reply_ticket).",
+      },
+      rendered: {
+        body_only: args.body.trim(),
+        signature: agentSignature,
+        full_message: renderedBodyWithSignature,
+      },
+      ready_to_send: {
+        tool: "zendesk_reply_ticket",
+        parameters: {
+          ticket_id: ticket.id,
+          updated_stamp: ticket.updated_at,
+          body: renderedBodyWithSignature,
+          visibility: args.visibility,
+          ...(args.status ? { status: args.status } : {}),
+        },
+      },
+      fetch_time: ticketResult.fetch_time,
+      rate_limit: ticketResult.rate_limit,
+    };
+  }
+
   public async replyTicket(input: TicketReplyInput) {
     const args = replyTicketSchema.parse(input);
     this.requireWrites();
     const { user } = await this.getUser("me");
+
+    let commentBody = args.body;
+    if (args.include_signature && user.signature && user.signature.trim()) {
+      const sig = user.signature.trim();
+      if (!commentBody.trim().endsWith(sig)) {
+        commentBody = `${commentBody.trim()}\n\n${sig}`;
+      }
+    }
+
     return this.putTicket(args.ticket_id, {
-      safe_update: true, updated_stamp: args.updated_stamp,
+      safe_update: true,
+      updated_stamp: args.updated_stamp,
       ...(args.status ? { status: args.status } : {}),
-      comment: { body: args.body, public: args.visibility === "public", author_id: user.id },
+      comment: {
+        body: commentBody,
+        public: args.visibility === "public",
+        author_id: user.id,
+      },
     });
   }
 
@@ -359,7 +554,8 @@ export class ZendeskApiClient {
 
     const { data, rateLimit, fetchTime } = await this.getJson<{
       ticket?: Record<string, unknown>;
-    }>(`/api/v2/tickets/${ticketId}.json`);
+      users?: Array<Record<string, unknown>>;
+    }>(`/api/v2/tickets/${ticketId}.json?include=users`);
 
     const rawTicket = data.ticket;
     if (!rawTicket || typeof rawTicket !== "object") {
@@ -368,6 +564,87 @@ export class ZendeskApiClient {
         `Unexpected response payload from Zendesk for ticket #${ticketId}.`
       );
     }
+
+    const recipient =
+      typeof rawTicket.recipient === "string" ? rawTicket.recipient : null;
+
+    const requesterId =
+      typeof rawTicket.requester_id === "number"
+        ? rawTicket.requester_id
+        : null;
+    const submitterId =
+      typeof rawTicket.submitter_id === "number"
+        ? rawTicket.submitter_id
+        : null;
+    const assigneeId =
+      typeof rawTicket.assignee_id === "number" ? rawTicket.assignee_id : null;
+
+    const collaboratorIds = Array.isArray(rawTicket.collaborator_ids)
+      ? rawTicket.collaborator_ids.filter(
+          (id): id is number => typeof id === "number"
+        )
+      : [];
+    const emailCcIds = Array.isArray(rawTicket.email_cc_ids)
+      ? rawTicket.email_cc_ids.filter(
+          (id): id is number => typeof id === "number"
+        )
+      : [];
+    const followerIds = Array.isArray(rawTicket.follower_ids)
+      ? rawTicket.follower_ids.filter(
+          (id): id is number => typeof id === "number"
+        )
+      : [];
+
+    const userMap = new Map<number, TicketUserSummary>();
+    if (Array.isArray(data.users)) {
+      for (const u of data.users) {
+        if (typeof u?.id === "number") {
+          userMap.set(u.id, {
+            id: u.id,
+            name: typeof u.name === "string" ? u.name : undefined,
+            email: typeof u.email === "string" ? u.email : null,
+            role: typeof u.role === "string" ? u.role : null,
+          });
+        }
+      }
+    }
+
+    const resolveUserSummary = (id: number | null): TicketUserSummary | null => {
+      if (id === null) return null;
+      const user = userMap.get(id);
+      return user ?? { id };
+    };
+
+    const requesterSummary = resolveUserSummary(requesterId);
+    const emailCcsSummary = emailCcIds.map((id) => resolveUserSummary(id)!);
+    const collaboratorsSummary = collaboratorIds.map(
+      (id) => resolveUserSummary(id)!
+    );
+    const followersSummary = followerIds.map((id) => resolveUserSummary(id)!);
+
+    const publicReplyWillNotify: string[] = [];
+    if (requesterSummary) {
+      const namePart = requesterSummary.name
+        ? requesterSummary.name
+        : `User #${requesterSummary.id}`;
+      const emailPart = requesterSummary.email
+        ? ` <${requesterSummary.email}>`
+        : "";
+      publicReplyWillNotify.push(`${namePart}${emailPart} (Requester)`);
+    }
+    for (const cc of emailCcsSummary) {
+      const namePart = cc.name ? cc.name : `User #${cc.id}`;
+      const emailPart = cc.email ? ` <${cc.email}>` : "";
+      publicReplyWillNotify.push(`${namePart}${emailPart} (CC)`);
+    }
+
+    const recipientsSummary: TicketRecipientsSummary = {
+      to: requesterSummary,
+      ccs: emailCcsSummary,
+      followers: followersSummary,
+      original_recipient_address: recipient,
+      public_reply_will_notify: publicReplyWillNotify,
+    };
 
     let fieldLabels: Map<number, string> | null = null;
     const rawCustomFields = Array.isArray(rawTicket.custom_fields)
@@ -413,18 +690,17 @@ export class ZendeskApiClient {
         priority:
           typeof rawTicket.priority === "string" ? rawTicket.priority : null,
         type: typeof rawTicket.type === "string" ? rawTicket.type : null,
-        requester_id:
-          typeof rawTicket.requester_id === "number"
-            ? rawTicket.requester_id
-            : null,
-        submitter_id:
-          typeof rawTicket.submitter_id === "number"
-            ? rawTicket.submitter_id
-            : null,
-        assignee_id:
-          typeof rawTicket.assignee_id === "number"
-            ? rawTicket.assignee_id
-            : null,
+        recipient,
+        requester_id: requesterId,
+        submitter_id: submitterId,
+        assignee_id: assigneeId,
+        collaborator_ids: collaboratorIds,
+        email_cc_ids: emailCcIds,
+        follower_ids: followerIds,
+        requester: requesterSummary,
+        email_ccs: emailCcsSummary,
+        collaborators: collaboratorsSummary,
+        recipients: recipientsSummary,
         organization_id:
           typeof rawTicket.organization_id === "number"
             ? rawTicket.organization_id
@@ -778,6 +1054,8 @@ export class ZendeskApiClient {
         time_zone:
           typeof rawUser.time_zone === "string" ? rawUser.time_zone : null,
         locale: typeof rawUser.locale === "string" ? rawUser.locale : null,
+        signature:
+          typeof rawUser.signature === "string" ? rawUser.signature : null,
         created_at:
           typeof rawUser.created_at === "string" ? rawUser.created_at : null,
         updated_at:

@@ -48,14 +48,15 @@ Configuration is read from the repository `.env`, current directory, user config
 
 | Tool | Behavior |
 | --- | --- |
-| `zendesk_get_ticket` | Ticket metadata and initial description, custom field IDs/values and optional labels; accepts ID or configured-tenant ticket URL. |
+| `zendesk_get_ticket` | Ticket metadata, initial description, custom fields, CCs (`email_ccs`, `collaborators`), support recipient address, and public reply notification recipients summary. |
 | `zendesk_list_ticket_comments` | Paginated comments with explicit public/internal visibility, author IDs, attachment metadata and continuation. |
 | `zendesk_search_tickets` | Ticket-only search; reports the 1,000-result cap and indexing delay. |
 | `zendesk_get_attachment` | Ticket-bound attachment metadata; optional images/text or embedded binary/PDF resources, up to 10 MiB. |
-| `zendesk_get_user` | User identity, including `me`; disable with `ZENDESK_ENABLE_USER_TOOL=false`. |
+| `zendesk_get_user` | User identity and outgoing profile signature, including `me`; disable with `ZENDESK_ENABLE_USER_TOOL=false`. |
 | `zendesk_list_ticket_fields` | System/custom field definitions, allowed options, types and required flags. |
+| `zendesk_preview_ticket_reply` | Rendered preview of a public reply or internal note before sending: shows email recipients (Requester, CCs), agent signature, full rendered text, and `updated_stamp`. |
 | `zendesk_update_ticket_fields` | Opt-in updates to specified fields on one existing ticket. |
-| `zendesk_reply_ticket` | Opt-in public reply or internal note under the authenticated agent's identity. |
+| `zendesk_reply_ticket` | Opt-in public reply or internal note under the authenticated agent's identity; optional `include_signature` flag. |
 | `zendesk_check_replies` | Poll all accessible tickets immediately and record new-comment metadata locally. |
 | `zendesk_get_reply_updates` | Read the local reply inbox for Dot, optionally with `since` and `limit`. |
 
