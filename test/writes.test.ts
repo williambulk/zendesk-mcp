@@ -137,6 +137,30 @@ it("renders preview with CCs, reply recipients, signature, and ready_to_send pay
       },
     });
 
+    // Default include_signature is false, preserving exact drafted body without doubling
+    const defaultPreview = await client.previewTicketReply({
+      ticket_id: 123,
+      body: "Drafted message with sign-off.\n\n-- \nWilliam Support",
+      visibility: "public",
+    });
+    assert.equal(defaultPreview.signature.included_in_rendered_body, false);
+    assert.equal(
+      defaultPreview.rendered.full_message,
+      "Drafted message with sign-off.\n\n-- \nWilliam Support"
+    );
+
+    // If include_signature is true but body already contains signature, does not double
+    const noDoublePreview = await client.previewTicketReply({
+      ticket_id: 123,
+      body: "Drafted message.\n\n-- \nWilliam Support",
+      visibility: "public",
+      include_signature: true,
+    });
+    assert.equal(
+      noDoublePreview.rendered.full_message,
+      "Drafted message.\n\n-- \nWilliam Support"
+    );
+
     // Internal note preview shows no notifications sent
     const internalPreview = await client.previewTicketReply({
       ticket_id: 123,
@@ -150,7 +174,7 @@ it("renders preview with CCs, reply recipients, signature, and ready_to_send pay
   });
 });
 
-it("appends agent signature to comment body when include_signature is true", async () => {
+it("appends agent signature to comment body when include_signature is true and not already present", async () => {
   await setup(async (client, _, calls) => {
     await client.replyTicket({
       ticket_id: 123,
@@ -163,6 +187,20 @@ it("appends agent signature to comment body when include_signature is true", asy
     assert.ok(putCall);
     assert.equal(
       putCall.body.ticket.comment.body,
+      "Your order is on the way.\n\n-- \nWilliam Support"
+    );
+
+    // If already present, does not double
+    await client.replyTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      body: "Your order is on the way.\n\n-- \nWilliam Support",
+      visibility: "public",
+      include_signature: true,
+    });
+    const secondPut = calls.filter((c) => c.method === "PUT")[1];
+    assert.equal(
+      secondPut.body.ticket.comment.body,
       "Your order is on the way.\n\n-- \nWilliam Support"
     );
   });

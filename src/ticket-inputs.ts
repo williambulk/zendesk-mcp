@@ -40,7 +40,7 @@ export const previewReplyTicketSchema = z.strictObject({
   ticket_id: ticketIdSchema.describe("Positive integer ticket ID (e.g. 12345) or exact https://{subdomain}.zendesk.com/agent/tickets/{id} URL."),
   body: z.string().trim().min(1).max(16000).describe("Proposed reply or note body."),
   visibility: z.enum(["public", "internal"]).default("public").describe("Whether the reply is 'public' (customer and CCs emailed) or 'internal' (private note visible only to agents)."),
-  include_signature: z.boolean().optional().default(true).describe("Whether to include the agent's signature in the rendered preview. (Zendesk API does not auto-append agent signatures to API comments unless present in the comment body)."),
+  include_signature: z.boolean().optional().default(false).describe("Whether to append the agent's signature to the rendered preview body. Default false to prevent doubling when the drafted body already includes a sign-off."),
   status: z.enum(["open", "pending", "hold", "solved"]).optional().describe("Optional proposed status to transition the ticket to."),
 });
 

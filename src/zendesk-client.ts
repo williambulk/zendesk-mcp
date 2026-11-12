@@ -410,11 +410,11 @@ export class ZendeskApiClient {
 
     const agentSignature = agentUser.signature?.trim() || null;
     const shouldIncludeSignature =
-      args.include_signature !== false && Boolean(agentSignature);
+      Boolean(args.include_signature) && Boolean(agentSignature);
 
     let renderedBodyWithSignature = args.body.trim();
     if (shouldIncludeSignature && agentSignature) {
-      if (!renderedBodyWithSignature.endsWith(agentSignature)) {
+      if (!renderedBodyWithSignature.includes(agentSignature)) {
         renderedBodyWithSignature = `${renderedBodyWithSignature}\n\n${agentSignature}`;
       }
     }
@@ -489,7 +489,7 @@ export class ZendeskApiClient {
     let commentBody = args.body;
     if (args.include_signature && user.signature && user.signature.trim()) {
       const sig = user.signature.trim();
-      if (!commentBody.trim().endsWith(sig)) {
+      if (!commentBody.includes(sig)) {
         commentBody = `${commentBody.trim()}\n\n${sig}`;
       }
     }
