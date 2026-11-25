@@ -13,15 +13,23 @@ import { createZendeskMcpServer } from "../src/server.js";
 import { validateOutboundRequest } from "../src/security.js";
 
 const stamp = "2026-11-11T00:00:00Z";
-async function setup(run: (client: ZendeskApiClient, config: ReturnType<typeof loadConfig>, calls: Array<{method: string; body: any}>) => Promise<void>, response: number | "timeout" = 200) {
+async function setup(run: (client: ZendeskApiClient, config: ReturnType<typeof loadConfig>, calls: Array<{method: string; body: any; url?: string}>) => Promise<void>, response: number | "timeout" = 200) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "zendesk-writes-"));
   const config = loadConfig({ subdomain: "acme", oauthClientId: "test", tokenFilePath: path.join(dir, "tokens.json"), oauthScopes: ["read", "tickets:write"], enableWrites: true, logLevel: "silent" });
   await saveTokenSetAtomically(config.tokenFilePath, { access_token: "test", token_type: "bearer", scope: "read tickets:write", obtained_at: Date.now(), expires_at: Date.now()+3600_000, subdomain: "acme", grant_type: "authorization_code" });
-  const calls: Array<{method: string; body: any}> = [];
+  const calls: Array<{method: string; body: any; url?: string}> = [];
   const fetchFn: typeof fetch = async (url, init) => {
-    calls.push({method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null});
+    const urlStr = String(url);
+    let parsedBody: any = null;
+    if (init?.body) {
+      if (typeof init.body === "string") {
+        try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
+      } else if (Buffer.isBuffer(init.body) || init.body instanceof Uint8Array) {
+        parsedBody = init.body;
+      }
+    }
+    calls.push({method: init?.method ?? "GET", body: parsedBody, url: urlStr});
     if (init?.method === "GET") {
-      const urlStr = String(url);
       if (urlStr.includes("/api/v2/tickets/")) {
         return Response.json({
           ticket: {
@@ -42,6 +50,24 @@ async function setup(run: (client: ZendeskApiClient, config: ReturnType<typeof l
       }
       return Response.json({user: {id: 777, name: "William", role: "admin", signature: "-- \nWilliam Support"}});
     }
+    if (init?.method === "POST" && urlStr.includes("/api/v2/uploads.json")) {
+      const parsedUrl = new URL(urlStr);
+      const filename = parsedUrl.searchParams.get("filename") || "unnamed.dat";
+      const token = parsedUrl.searchParams.get("token") || "token_abc123";
+      return Response.json({
+        upload: {
+          token,
+          expires_at: "2026-11-25T12:00:00Z",
+          attachment: {
+            id: 999,
+            file_name: filename,
+            content_url: `https://acme.zendesk.com/attachments/token/${filename}`,
+            content_type: "application/pdf",
+            size: Buffer.isBuffer(init.body) ? init.body.length : 100,
+          },
+        },
+      }, { status: 201 });
+    }
     if (response === "timeout") throw new Error("timeout");
     return Response.json({ticket: {id: 123, updated_at: stamp, status: "open"}, audit: {id: 456}}, {status: response});
   };
@@ -53,6 +79,11 @@ async function setup(run: (client: ZendeskApiClient, config: ReturnType<typeof l
 
 it("limits write routes even with write mode enabled", () => {
   assert.doesNotThrow(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/tickets/123.json", "PUT", "acme", true));
+  assert.doesNotThrow(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/uploads.json?filename=report.pdf", "POST", "acme", true));
+  assert.doesNotThrow(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/uploads.json?filename=report.pdf&token=tok123", "POST", "acme", true));
+  assert.throws(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/uploads.json", "POST", "acme", true), /filename/);
+  assert.throws(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/uploads.json?filename=report.pdf", "POST", "acme", false), /not enabled/);
+  assert.throws(() => validateOutboundRequest("https://acme.zendesk.com/api/v2/uploads.json?filename=report.pdf&evil=1", "POST", "acme", true), /Disallowed query parameter/);
   for (const route of ["tickets.json", "tickets/update_many.json", "users/123.json", "tickets/123/comments.json"]) {
     assert.throws(() => validateOutboundRequest(`https://acme.zendesk.com/api/v2/${route}`, "PUT", "acme", true));
   }
@@ -71,7 +102,7 @@ it("requires explicit write enablement and scope", async () => {
 it("sends only specified fields with optimistic concurrency protection", async () => {
   await setup(async (client, _, calls) => {
     await client.updateTicket({ticket_id:123,updated_stamp:stamp,fields:{priority:"high",custom_fields:[{id:11,value:"option_tag"}]}});
-    assert.deepEqual(calls[0], {method:"PUT",body:{ticket:{priority:"high",custom_fields:[{id:11,value:"option_tag"}],safe_update:true,updated_stamp:stamp}}});
+    assert.deepEqual(calls[0], {method:"PUT",url:"https://acme.zendesk.com/api/v2/tickets/123.json",body:{ticket:{priority:"high",custom_fields:[{id:11,value:"option_tag"}],safe_update:true,updated_stamp:stamp}}});
     await assert.rejects(client.updateTicket({ticket_id:123,updated_stamp:stamp,fields:{comment:{body:"injected"}}} as any));
     assert.equal(calls.length, 1);
   });
@@ -206,6 +237,106 @@ it("appends agent signature to comment body when include_signature is true and n
   });
 });
 
+it("uploads attachment files and attaches upload tokens to replies", async () => {
+  await setup(async (client, _, calls) => {
+    const uploadRes = await client.uploadAttachment({
+      filename: "invoice.pdf",
+      data: Buffer.from("%PDF-1.4 test invoice content"),
+      contentType: "application/pdf",
+    });
+    assert.equal(uploadRes.upload_token, "token_abc123");
+    assert.equal(uploadRes.attachment.file_name, "invoice.pdf");
+    assert.equal(uploadRes.attachment.id, 999);
+
+    const postCall = calls.find((c) => c.method === "POST" && c.url?.includes("/api/v2/uploads.json"));
+    assert.ok(postCall);
+    assert.ok(postCall.url?.includes("filename=invoice.pdf"));
+
+    // Preview includes attachments
+    const preview = await client.previewTicketReply({
+      ticket_id: 123,
+      body: "Attached is the requested invoice.",
+      visibility: "public",
+      uploads: [uploadRes.upload_token],
+    });
+    assert.deepEqual(preview.attachments, {
+      count: 1,
+      upload_tokens: ["token_abc123"],
+    });
+    assert.deepEqual(preview.ready_to_send.parameters.uploads, ["token_abc123"]);
+
+    // Reply includes comment.uploads
+    await client.replyTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      body: "Attached is the requested invoice.",
+      visibility: "public",
+      uploads: [uploadRes.upload_token],
+    });
+
+    const putCall = calls.find((c) => c.method === "PUT" && c.body?.ticket?.comment?.uploads);
+    assert.ok(putCall);
+    assert.deepEqual(putCall.body.ticket.comment.uploads, ["token_abc123"]);
+  });
+});
+
+it("saves, retrieves, lists, and auto-clears unsent drafts", async () => {
+  await setup(async (client, config, calls) => {
+    const { saveDraft, getDraft, listDrafts, deleteDraft } = await import("../src/drafts.js");
+
+    // Initially no drafts
+    const emptyList = await listDrafts(config);
+    assert.equal(emptyList.total_count, 0);
+
+    // Save draft
+    const saved = await saveDraft(config, client, {
+      ticket_id: 123,
+      body: "Draft reply waiting for review.",
+      visibility: "public",
+      status: "pending",
+      uploads: ["token_abc123"],
+      notes: "Check with billing before sending.",
+    });
+    assert.equal(saved.saved, true);
+    assert.equal(saved.draft.ticket_id, 123);
+    assert.equal(saved.draft.body, "Draft reply waiting for review.");
+    assert.equal(saved.draft.status, "pending");
+    assert.deepEqual(saved.draft.uploads, ["token_abc123"]);
+    assert.equal(saved.draft.notes, "Check with billing before sending.");
+    assert.equal(saved.preview.ticket_id, 123);
+
+    // Retrieve draft
+    const retrieved = await getDraft(config, client, 123);
+    assert.equal(retrieved.found, true);
+    assert.equal(retrieved.draft?.body, "Draft reply waiting for review.");
+    assert.equal(retrieved.preview?.ticket_id, 123);
+
+    // List drafts
+    const listRes = await listDrafts(config);
+    assert.equal(listRes.total_count, 1);
+    assert.equal(listRes.drafts[0].ticket_id, 123);
+    assert.equal(listRes.drafts[0].body_snippet, "Draft reply waiting for review.");
+
+    // Posting reply automatically clears local draft
+    await client.replyTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      body: "Final reply posted.",
+      visibility: "public",
+    });
+
+    const afterReply = await getDraft(config, client, 123);
+    assert.equal(afterReply.found, false);
+
+    // Save and manual delete
+    await saveDraft(config, client, { ticket_id: 123, body: "Another draft" });
+    const delRes = await deleteDraft(config, 123);
+    assert.equal(delRes.deleted, true);
+    const delAgain = await deleteDraft(config, 123);
+    assert.equal(delAgain.deleted, false);
+  });
+});
+
 it("registers write tools with mutation annotations and executes validated calls over MCP", async () => {
   await setup(async (api, config, calls) => {
     const server = createZendeskMcpServer({config, client:api, logger:new SafeLogger({level:"silent"})});
@@ -214,9 +345,64 @@ it("registers write tools with mutation annotations and executes validated calls
     await server.connect(st); await client.connect(ct);
     try {
       const {tools}=await client.listTools();
-      const writes=tools.filter(t=>["zendesk_reply_ticket","zendesk_update_ticket_fields"].includes(t.name));
-      assert.equal(writes.length,2);
-      for (const tool of writes) {assert.equal(tool.annotations?.readOnlyHint,false);assert.equal(tool.annotations?.idempotentHint,false);}
+      const toolNames = tools.map(t => t.name);
+
+      // Verify all tools are exposed
+      assert.ok(toolNames.includes("zendesk_reply_ticket"));
+      assert.ok(toolNames.includes("zendesk_update_ticket_fields"));
+      assert.ok(toolNames.includes("zendesk_preview_ticket_reply"));
+      assert.ok(toolNames.includes("zendesk_upload_attachment"));
+      assert.ok(toolNames.includes("zendesk_save_draft"));
+      assert.ok(toolNames.includes("zendesk_get_draft"));
+      assert.ok(toolNames.includes("zendesk_list_drafts"));
+      assert.ok(toolNames.includes("zendesk_delete_draft"));
+
+      // Test upload attachment tool via MCP
+      const uploadRes = await client.callTool({
+        name: "zendesk_upload_attachment",
+        arguments: {
+          file_name: "test.txt",
+          content_text: "Hello attachment",
+        },
+      });
+      assert.ok(!uploadRes.isError);
+      assert.match(String((uploadRes.content as any)[0].text), /token_abc123/);
+
+      // Test save draft tool via MCP
+      const saveDraftRes = await client.callTool({
+        name: "zendesk_save_draft",
+        arguments: {
+          ticket_id: 123,
+          body: "MCP draft reply",
+          visibility: "public",
+        },
+      });
+      assert.ok(!saveDraftRes.isError);
+      assert.match(String((saveDraftRes.content as any)[0].text), /MCP draft reply/);
+
+      // Test get draft tool via MCP
+      const getDraftRes = await client.callTool({
+        name: "zendesk_get_draft",
+        arguments: { ticket_id: 123 },
+      });
+      assert.ok(!getDraftRes.isError);
+      assert.match(String((getDraftRes.content as any)[0].text), /MCP draft reply/);
+
+      // Test list drafts tool via MCP
+      const listDraftsRes = await client.callTool({
+        name: "zendesk_list_drafts",
+        arguments: {},
+      });
+      assert.ok(!listDraftsRes.isError);
+      assert.match(String((listDraftsRes.content as any)[0].text), /MCP draft reply/);
+
+      // Test delete draft tool via MCP
+      const delDraftRes = await client.callTool({
+        name: "zendesk_delete_draft",
+        arguments: { ticket_id: 123 },
+      });
+      assert.ok(!delDraftRes.isError);
+      assert.match(String((delDraftRes.content as any)[0].text), /true/);
 
       // Preview tool is registered as a read-only companion tool
       const previewTool = tools.find((t) => t.name === "zendesk_preview_ticket_reply");

@@ -213,6 +213,30 @@ export function validateOutboundRequest(
     return url;
   }
 
+  // Opt-in ticket writes: uploading attachments for comments
+  if (
+    allowTicketWrite &&
+    normalizedMethod === "POST" &&
+    pathname === "/api/v2/uploads.json"
+  ) {
+    const filename = url.searchParams.get("filename");
+    if (!filename || !filename.trim()) {
+      throw new PolicyViolationError(
+        "INVALID_UPLOAD_REQUEST",
+        "Attachment upload requires a non-empty filename query parameter."
+      );
+    }
+    for (const param of url.searchParams.keys()) {
+      if (param !== "filename" && param !== "token") {
+        throw new PolicyViolationError(
+          "INVALID_UPLOAD_REQUEST",
+          `Disallowed query parameter "${param}" on attachment upload request.`
+        );
+      }
+    }
+    return url;
+  }
+
   // All other business API routes are strictly GET-only
   if (normalizedMethod !== "GET") {
     throw new PolicyViolationError(

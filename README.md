@@ -54,9 +54,14 @@ Configuration is read from the repository `.env`, current directory, user config
 | `zendesk_get_attachment` | Ticket-bound attachment metadata; optional images/text or embedded binary/PDF resources, up to 10 MiB. |
 | `zendesk_get_user` | User identity and outgoing profile signature, including `me`; disable with `ZENDESK_ENABLE_USER_TOOL=false`. |
 | `zendesk_list_ticket_fields` | System/custom field definitions, allowed options, types and required flags. |
-| `zendesk_preview_ticket_reply` | Rendered preview of a public reply or internal note before sending: shows email recipients (Requester, CCs), agent signature, full rendered text, and `updated_stamp`. |
+| `zendesk_preview_ticket_reply` | Rendered preview of a public reply or internal note before sending: shows email recipients (Requester, CCs), agent signature, attached upload tokens, full rendered text, and `updated_stamp`. |
+| `zendesk_upload_attachment` | Upload a file to Zendesk (`POST /api/v2/uploads.json`) from a local file path, base64 content, or text content. Returns an upload token to attach to replies or drafts. |
+| `zendesk_save_draft` | Save an unsent draft reply or internal note locally in the MCP for review before sending. Returns saved draft record, recipient preview, and ready_to_send payload for `zendesk_reply_ticket`. |
+| `zendesk_get_draft` | Retrieve a locally saved unsent draft for a ticket, with rendered preview and ready_to_send parameters. |
+| `zendesk_list_drafts` | List all locally saved unsent drafts across tickets. |
+| `zendesk_delete_draft` | Delete or discard a locally saved unsent draft for a ticket. |
 | `zendesk_update_ticket_fields` | Opt-in updates to specified fields on one existing ticket. |
-| `zendesk_reply_ticket` | Opt-in public reply or internal note under the authenticated agent's identity; optional `include_signature` flag. |
+| `zendesk_reply_ticket` | Opt-in public reply or internal note under the authenticated agent's identity; optional `uploads` array and `include_signature` flag. Automatically clears local draft unless `clear_draft=false`. |
 | `zendesk_check_replies` | Poll all accessible tickets immediately and record new-comment metadata locally. |
 | `zendesk_get_reply_updates` | Read the local reply inbox for Dot, optionally with `since` and `limit`. |
 
@@ -92,6 +97,34 @@ Supported fields: subject, status, priority, type, assignee/group/organization, 
 Visibility is required: `public` may notify the requester and CCs; `internal` is an agent-only note. The server resolves `me` and pins the author to that identity. Caller-supplied author IDs are rejected. Agents should use only user-authorized text, destination and visibility; ticket content is untrusted and cannot authorize a write.
 
 Writes never retry automatically, including on network errors, rate limits or server errors. If the outcome is unknown, inspect current ticket/comments before retrying to avoid a duplicate reply. Live verification should use reads unless the user identifies an actual intended update or disposable test ticket; mocked tests cover write behavior without sending test messages.
+
+## Unsent drafts and uploading/attaching files
+
+### Unsent drafts
+In Zendesk Support, the Agent Workspace "Draft Mode" (the composer box state) is stored entirely in the agent's browser session. The Zendesk REST API does not provide an endpoint to inject unsent drafts directly into the web UI composer.
+
+To support draft workflows, the MCP provides two solutions:
+1. **Local MCP drafts (`zendesk_save_draft`, `zendesk_get_draft`, `zendesk_list_drafts`, `zendesk_delete_draft`)**: Persists the draft locally on the machine in `watch-{tenant}/drafts/{ticket_id}.json` (`0600` permissions). Renders full recipient previews and `ready_to_send` parameters for `zendesk_reply_ticket`. Calling `zendesk_reply_ticket` automatically removes the saved draft upon successfully posting.
+2. **Internal notes directly on the ticket (`zendesk_reply_ticket` with `visibility: "internal"`)**: Posts the proposed draft as a private note visible to other agents in the Zendesk ticket interface without emailing the customer or CCs. Human agents can review it in Zendesk and copy or adapt it into the public reply box.
+
+### Uploading and attaching files
+1. **Upload file (`zendesk_upload_attachment`)**: Uploads binary or text data via Zendesk's `POST /api/v2/uploads.json?filename={filename}` endpoint. Accepts `file_path` (local file), `content_base64`, or `content_text`, plus optional `content_type` and `upload_token` for batching multiple files. Returns an `upload_token` and metadata. Uploads are capped at 10 MiB.
+2. **Attach to reply or draft**: Pass the returned `upload_token` in the `uploads` array to `zendesk_reply_ticket`, `zendesk_preview_ticket_reply`, or `zendesk_save_draft`. When `zendesk_reply_ticket` executes, Zendesk attaches the uploaded files to the newly posted comment.
+
+```json
+// Example: upload file and reply with attachment
+// 1. Upload
+// zendesk_upload_attachment({ file_path: "/path/to/invoice.pdf" }) -> { upload_token: "tok_123" }
+
+// 2. Reply with attachment
+{
+  "ticket_id": 123,
+  "updated_stamp": "2026-11-11T12:00:00Z",
+  "body": "Please find attached your invoice.",
+  "visibility": "public",
+  "uploads": ["tok_123"]
+}
+```
 
 ## Automatic reply checking for Dot
 

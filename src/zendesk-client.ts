@@ -1,3 +1,4 @@
+import path from "node:path";
 import { ZendeskMcpConfig } from "./config.js";
 import {
   PolicyViolationError,
@@ -17,6 +18,7 @@ import {
   TicketPreviewReplyInput,
 } from "./ticket-inputs.js";
 import { downloadAttachment, MAX_ATTACHMENT_BYTES } from "./attachment-reader.js";
+import { deleteDraft } from "./drafts.js";
 import {
   boundPlainText,
   enforceTicketSearchQuery,
@@ -284,6 +286,10 @@ export interface NormalizedReplyPreviewResult {
     signature: string | null;
     full_message: string;
   };
+  attachments?: {
+    count: number;
+    upload_tokens: string[];
+  };
   ready_to_send: {
     tool: "zendesk_reply_ticket";
     parameters: {
@@ -292,6 +298,7 @@ export interface NormalizedReplyPreviewResult {
       body: string;
       visibility: "public" | "internal";
       status?: "open" | "pending" | "hold" | "solved";
+      uploads?: string[];
     };
   };
   fetch_time: string;
@@ -466,6 +473,14 @@ export class ZendeskApiClient {
         signature: agentSignature,
         full_message: renderedBodyWithSignature,
       },
+      ...(args.uploads && args.uploads.length > 0
+        ? {
+            attachments: {
+              count: args.uploads.length,
+              upload_tokens: args.uploads,
+            },
+          }
+        : {}),
       ready_to_send: {
         tool: "zendesk_reply_ticket",
         parameters: {
@@ -474,11 +489,112 @@ export class ZendeskApiClient {
           body: renderedBodyWithSignature,
           visibility: args.visibility,
           ...(args.status ? { status: args.status } : {}),
+          ...(args.uploads && args.uploads.length > 0 ? { uploads: args.uploads } : {}),
         },
       },
       fetch_time: ticketResult.fetch_time,
       rate_limit: ticketResult.rate_limit,
     };
+  }
+
+  public async uploadAttachment(options: {
+    filename: string;
+    data: Buffer;
+    contentType?: string;
+    token?: string;
+  }) {
+    this.requireWrites();
+    if (!options.filename || !options.filename.trim()) {
+      throw new PolicyViolationError("INVALID_FILENAME", "Attachment filename cannot be empty.");
+    }
+    const safeFilename = sanitizeFileName(options.filename);
+    if (options.data.length > MAX_ATTACHMENT_BYTES) {
+      throw new PolicyViolationError("ATTACHMENT_TOO_LARGE", `Attachment exceeds the 10 MiB upload limit (${options.data.length} bytes).`);
+    }
+
+    const urlObj = new URL(`/api/v2/uploads.json`, getTenantOrigin(this.config.subdomain));
+    urlObj.searchParams.set("filename", safeFilename);
+    if (options.token) {
+      urlObj.searchParams.set("token", options.token);
+    }
+    const validatedUrl = validateOutboundRequest(urlObj, "POST", this.config.subdomain, true);
+
+    const release = await this.semaphore.acquire();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs);
+    try {
+      const accessToken = await this.oauthManager.getValidAccessToken();
+      const contentType = options.contentType || this.inferContentType(safeFilename);
+      const response = await this.fetchFn(validatedUrl.toString(), {
+        method: "POST",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/json",
+          "Content-Type": contentType,
+        },
+        body: options.data,
+      });
+
+      if (!response.ok) {
+        throw new ZendeskApiError(response.status, `Attachment upload returned HTTP ${response.status}.`, { errorCode: `upload_http_${response.status}` });
+      }
+
+      const data = (await response.json()) as {
+        upload?: {
+          token: string;
+          expires_at?: string;
+          attachment?: {
+            id: number;
+            file_name: string;
+            content_url: string;
+            content_type: string;
+            size: number;
+          };
+        };
+      };
+
+      if (!data.upload || !data.upload.token || !data.upload.attachment) {
+        throw new ZendeskApiError(502, "Unexpected attachment upload response structure from Zendesk.");
+      }
+
+      return {
+        upload_token: data.upload.token,
+        attachment: {
+          id: data.upload.attachment.id,
+          file_name: data.upload.attachment.file_name,
+          content_url: data.upload.attachment.content_url,
+          content_type: data.upload.attachment.content_type,
+          size: data.upload.attachment.size,
+        },
+        ...(data.upload.expires_at ? { expires_at: data.upload.expires_at } : {}),
+        fetch_time: new Date().toISOString(),
+      };
+    } finally {
+      clearTimeout(timeout);
+      release();
+    }
+  }
+
+  private inferContentType(filename: string): string {
+    const ext = path.extname(filename).toLowerCase();
+    switch (ext) {
+      case ".pdf": return "application/pdf";
+      case ".png": return "image/png";
+      case ".jpg":
+      case ".jpeg": return "image/jpeg";
+      case ".gif": return "image/gif";
+      case ".webp": return "image/webp";
+      case ".txt":
+      case ".log": return "text/plain";
+      case ".csv": return "text/csv";
+      case ".json": return "application/json";
+      case ".zip": return "application/zip";
+      case ".xml": return "application/xml";
+      case ".html": return "text/html";
+      default: return "application/octet-stream";
+    }
   }
 
   public async replyTicket(input: TicketReplyInput) {
@@ -494,7 +610,7 @@ export class ZendeskApiClient {
       }
     }
 
-    return this.putTicket(args.ticket_id, {
+    const result = await this.putTicket(args.ticket_id, {
       safe_update: true,
       updated_stamp: args.updated_stamp,
       ...(args.status ? { status: args.status } : {}),
@@ -502,8 +618,15 @@ export class ZendeskApiClient {
         body: commentBody,
         public: args.visibility === "public",
         author_id: user.id,
+        ...(args.uploads && args.uploads.length > 0 ? { uploads: args.uploads } : {}),
       },
     });
+
+    if (args.clear_draft !== false) {
+      await deleteDraft(this.config, args.ticket_id).catch(() => {});
+    }
+
+    return result;
   }
 
   private requireWrites(): void {
