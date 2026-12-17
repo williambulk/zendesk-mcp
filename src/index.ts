@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 dns.setDefaultResultOrder("ipv4first");
 import { runOAuthSetupCli, runStatusCli } from "./auth-cli.js";
 import { loadConfig } from "./config.js";
+import { McpEventsService } from "./events/service.js";
 import { startStreamableHttpServer } from "./http-transport.js";
 import { SafeLogger } from "./logger.js";
 import { ZendeskOAuthManager } from "./oauth.js";
@@ -43,10 +44,15 @@ async function main(): Promise<void> {
   );
 
   let oauthManagerRef: ZendeskOAuthManager | null = null;
+  let eventsServiceRef: McpEventsService | null = null;
   const knownSecrets = (): readonly (string | undefined)[] => [
     config.oauthClientSecret,
     config.httpBearerToken,
+    ...config.zendeskWebhookSigningSecrets,
+    config.zendeskWebhookBearerToken,
+    config.eventsSecretKey,
     ...(oauthManagerRef ? oauthManagerRef.getKnownSecrets() : []),
+    ...(eventsServiceRef ? eventsServiceRef.getKnownSecrets() : []),
   ];
 
   const logger = new SafeLogger({
@@ -99,16 +105,35 @@ async function main(): Promise<void> {
     throw new Error(`Unknown command "${subcommand}". Run with --help for usage.`);
   }
 
+  const eventsService = config.enableEvents
+    ? new McpEventsService({
+        config,
+        client,
+        logger,
+        verifyAccountAccess: async () => {
+          try {
+            await oauthManager.getValidAccessToken();
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      })
+    : undefined;
+  eventsServiceRef = eventsService ?? null;
+
   if (config.transport === "http") {
     const httpServer = await startStreamableHttpServer({
       config,
       client,
       logger,
       knownSecrets,
+      eventsService,
     });
 
     const shutdown = () => {
       logger.info("Shutting down Streamable HTTP server...");
+      eventsService?.close();
       httpServer.close(() => process.exit(0));
     };
     process.on("SIGINT", shutdown);
@@ -122,6 +147,7 @@ async function main(): Promise<void> {
     client,
     logger,
     knownSecrets,
+    eventsService,
   });
   const stdioTransport = new StdioServerTransport();
   await mcpServer.connect(stdioTransport);
@@ -136,6 +162,9 @@ main().catch((err) => {
   const safe = redactSecrets(raw, [
     process.env.ZENDESK_OAUTH_CLIENT_SECRET,
     process.env.MCP_HTTP_BEARER_TOKEN,
+    process.env.ZENDESK_WEBHOOK_SIGNING_SECRET,
+    process.env.ZENDESK_WEBHOOK_BEARER_TOKEN,
+    process.env.ZENDESK_EVENTS_SECRET_KEY,
   ]);
   process.stderr.write(`[zendesk-mcp] [FATAL] ${safe}\n`);
   process.exit(1);

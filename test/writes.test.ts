@@ -4,8 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { loadConfig } from "../src/config.js";
+import { PolicyViolationError, ZendeskApiError } from "../src/errors.js";
+import { startStreamableHttpServer } from "../src/http-transport.js";
 import { SafeLogger } from "../src/logger.js";
 import { ZendeskOAuthManager, saveTokenSetAtomically } from "../src/oauth.js";
 import { ZendeskApiClient } from "../src/zendesk-client.js";
@@ -427,4 +431,621 @@ it("registers write tools with mutation annotations and executes validated calls
       assert.ok(!good.isError); assert.equal(calls.filter(c=>c.method==="PUT").length,1);
     } finally {await client.close(); await server.close();}
   });
+});
+
+interface FollowerMockState {
+  ticket: {
+    id: number;
+    subject: string;
+    status: string;
+    updated_at: string;
+    recipient: string;
+    requester_id: number;
+    assignee_id: number | null;
+    email_cc_ids: number[];
+    collaborator_ids: number[];
+    follower_ids: number[];
+  };
+  users: Record<
+    number,
+    {
+      id: number;
+      name: string;
+      email: string;
+      role: string;
+      active: boolean;
+      suspended?: boolean;
+      verified?: boolean;
+    }
+  >;
+  putStatus?: number;
+  putErrorBody?: unknown;
+  mutateOnPut?: (
+    state: FollowerMockState,
+    putTicketBody: Record<string, unknown>
+  ) => void;
+}
+
+async function setupFollowerEnv(
+  state: FollowerMockState,
+  run: (
+    client: ZendeskApiClient,
+    config: ReturnType<typeof loadConfig>,
+    calls: Array<{ method: string; url: string; body: any }>,
+    oauthManager: ZendeskOAuthManager
+  ) => Promise<void>
+) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "zendesk-followers-"));
+  const config = loadConfig({
+    subdomain: "acme",
+    oauthClientId: "test",
+    tokenFilePath: path.join(dir, "tokens.json"),
+    oauthScopes: ["read", "tickets:write"],
+    enableWrites: true,
+    logLevel: "silent",
+  });
+  await saveTokenSetAtomically(config.tokenFilePath, {
+    access_token: "super_secret_access_token_xyz",
+    token_type: "bearer",
+    scope: "read tickets:write",
+    obtained_at: Date.now(),
+    expires_at: Date.now() + 3600_000,
+    subdomain: "acme",
+    grant_type: "authorization_code",
+  });
+
+  const calls: Array<{ method: string; url: string; body: any }> = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    const urlStr = String(input);
+    const method = init?.method ?? "GET";
+    let parsedBody: any = null;
+    if (typeof init?.body === "string") {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = init.body;
+      }
+    }
+    calls.push({ method, url: urlStr, body: parsedBody });
+
+    const url = new URL(urlStr);
+    if (method === "GET" && url.pathname === `/api/v2/tickets/${state.ticket.id}.json`) {
+      return Response.json({
+        ticket: { ...state.ticket },
+        users: Object.values(state.users),
+      });
+    }
+
+    const userMatch = /^\/api\/v2\/users\/(\d+)\.json$/.exec(url.pathname);
+    if (method === "GET" && userMatch) {
+      const uid = Number(userMatch[1]);
+      const user = state.users[uid];
+      if (!user) {
+        return Response.json({ error: "RecordNotFound" }, { status: 404 });
+      }
+      return Response.json({ user });
+    }
+
+    if (method === "PUT" && url.pathname === `/api/v2/tickets/${state.ticket.id}.json`) {
+      const status = state.putStatus ?? 200;
+      if (status !== 200) {
+        return Response.json(
+          state.putErrorBody ?? { error: `HTTP_${status}` },
+          { status }
+        );
+      }
+      const ticketBody = (parsedBody?.ticket ?? {}) as Record<string, unknown>;
+      if (state.mutateOnPut) {
+        state.mutateOnPut(state, ticketBody);
+      } else {
+        if (Array.isArray(ticketBody.followers)) {
+          for (const entry of ticketBody.followers as Array<{
+            user_id: number;
+            action: string;
+          }>) {
+            if (
+              entry.action === "put" &&
+              !state.ticket.follower_ids.includes(entry.user_id)
+            ) {
+              state.ticket.follower_ids = [...state.ticket.follower_ids, entry.user_id];
+            }
+          }
+        }
+        state.ticket.updated_at = "2026-11-11T00:05:00Z";
+      }
+      return Response.json({
+        ticket: {
+          id: state.ticket.id,
+          updated_at: state.ticket.updated_at,
+          status: state.ticket.status,
+        },
+        audit: { id: 888 },
+      });
+    }
+
+    throw new Error(`Unexpected request: ${method} ${urlStr}`);
+  };
+
+  const logger = new SafeLogger({ level: "silent" });
+  const oauthManager = new ZendeskOAuthManager({ config, logger, fetchFn });
+  const client = new ZendeskApiClient({
+    config,
+    logger,
+    oauthManager,
+    fetchFn,
+  });
+  try {
+    await run(client, config, calls, oauthManager);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+function createBaseFollowerState(): FollowerMockState {
+  return {
+    ticket: {
+      id: 123,
+      subject: "Follow-up test ticket",
+      status: "open",
+      updated_at: stamp,
+      recipient: "support@acme.com",
+      requester_id: 101,
+      assignee_id: 777,
+      email_cc_ids: [202],
+      collaborator_ids: [202, 303],
+      follower_ids: [303],
+    },
+    users: {
+      101: { id: 101, name: "Alice Customer", email: "alice@example.com", role: "end-user", active: true },
+      202: { id: 202, name: "Bob CC", email: "bob@example.com", role: "end-user", active: true },
+      303: { id: 303, name: "Existing Follower", email: "existing@acme.com", role: "agent", active: true },
+      404: { id: 404, name: "New Agent Follower", email: "newagent@acme.com", role: "agent", active: true },
+      405: { id: 405, name: "Admin Follower", email: "admin@acme.com", role: "admin", active: true },
+      505: { id: 505, name: "Suspended Agent", email: "suspended@acme.com", role: "agent", active: true, suspended: true },
+      506: { id: 506, name: "Inactive Agent", email: "inactive@acme.com", role: "agent", active: false },
+      777: { id: 777, name: "Assignee Agent", email: "assignee@acme.com", role: "agent", active: true },
+    },
+  };
+}
+
+it("adds a verified agent follower additively via followers action:put and confirms audience on read-back", async () => {
+  const state = createBaseFollowerState();
+  await setupFollowerEnv(state, async (client, _, calls) => {
+    const res = await client.updateTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      fields: { add_follower_ids: [404] },
+    });
+
+    // Verify exact PUT payload: additive followers action:put, safe_update, updated_stamp;
+    // no read-only follower_ids, no email_ccs/collaborators, no comment, no extra users.
+    const putCalls = calls.filter((c) => c.method === "PUT");
+    assert.equal(putCalls.length, 1);
+    assert.deepEqual(putCalls[0].body, {
+      ticket: {
+        followers: [{ user_id: 404, action: "put" }],
+        safe_update: true,
+        updated_stamp: stamp,
+      },
+    });
+    assert.equal("follower_ids" in putCalls[0].body.ticket, false);
+    assert.equal("add_follower_ids" in putCalls[0].body.ticket, false);
+    assert.equal("email_ccs" in putCalls[0].body.ticket, false);
+    assert.equal("collaborators" in putCalls[0].body.ticket, false);
+    assert.equal("comment" in putCalls[0].body.ticket, false);
+
+    // Pre-read + user verify + PUT + read-back GET
+    const ticketGets = calls.filter(
+      (c) => c.method === "GET" && c.url.includes("/api/v2/tickets/123.json")
+    );
+    assert.equal(ticketGets.length, 2);
+
+    assert.equal((res as any).noop, false);
+    assert.equal(res.updated_at, "2026-11-11T00:05:00Z");
+    assert.deepEqual((res as any).follower_update.added_follower_ids, [404]);
+    assert.deepEqual((res as any).follower_update.already_following_ids, []);
+    assert.deepEqual((res as any).follower_update.follower_ids, [303, 404]);
+    assert.equal((res as any).follower_update.read_back_verified, true);
+    assert.equal((res as any).follower_update.audience_preserved, true);
+    assert.deepEqual((res as any).follower_update.preserved_checks, {
+      requester_unchanged: true,
+      email_ccs_unchanged: true,
+      other_followers_unchanged: true,
+      assignee_unchanged: true,
+      status_unchanged: true,
+    });
+  });
+});
+
+it("treats already-present follower requests as a no-op and deduplicates mixed/repeated requests", async () => {
+  const state = createBaseFollowerState();
+  await setupFollowerEnv(state, async (client, _, calls) => {
+    // 1. Follower 303 is already on the ticket -> strict no-op (zero PUT requests)
+    const noopRes = await client.updateTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      fields: { add_follower_ids: [303] },
+    });
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 0);
+    assert.equal((noopRes as any).noop, true);
+    assert.deepEqual((noopRes as any).follower_update.added_follower_ids, []);
+    assert.deepEqual((noopRes as any).follower_update.already_following_ids, [303]);
+    assert.deepEqual((noopRes as any).follower_update.follower_ids, [303]);
+
+    // 2. Mixed existing (303) + duplicated new (404, 404) -> puts only 404 once
+    const mixedRes = await client.updateTicket({
+      ticket_id: 123,
+      updated_stamp: stamp,
+      fields: { add_follower_ids: [303, 404, 404] },
+    });
+    const putCalls = calls.filter((c) => c.method === "PUT");
+    assert.equal(putCalls.length, 1);
+    assert.deepEqual(putCalls[0].body.ticket.followers, [
+      { user_id: 404, action: "put" },
+    ]);
+    assert.deepEqual((mixedRes as any).follower_update.added_follower_ids, [404]);
+    assert.deepEqual((mixedRes as any).follower_update.already_following_ids, [303]);
+    assert.deepEqual((mixedRes as any).follower_update.follower_ids, [303, 404]);
+
+    // 3. Re-submitting 404 with the new updated_at is now a no-op
+    const secondRes = await client.updateTicket({
+      ticket_id: 123,
+      updated_stamp: mixedRes.updated_at,
+      fields: { add_follower_ids: [404] },
+    });
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 1);
+    assert.equal((secondRes as any).noop, true);
+  });
+});
+
+it("handles safe_update conflicts by failing with 409 without retrying until ticket is re-read", async () => {
+  // Case A: Stale updated_stamp detected on pre-read -> 409 with zero PUTs, then succeeds after re-read
+  const stateA = createBaseFollowerState();
+  stateA.ticket.updated_at = "2026-11-11T00:02:00Z";
+  await setupFollowerEnv(stateA, async (client, _, calls) => {
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [404] },
+        }),
+      (err: unknown) =>
+        err instanceof ZendeskApiError &&
+        err.status === 409 &&
+        err.errorCode === "update_conflict"
+    );
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 0);
+
+    // Re-read ticket, then retry with the fresh updated_at
+    const refreshed = await client.getTicket(123, { resolveCustomFields: false });
+    const retryRes = await client.updateTicket({
+      ticket_id: 123,
+      updated_stamp: refreshed.ticket.updated_at,
+      fields: { add_follower_ids: [404] },
+    });
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 1);
+    assert.deepEqual((retryRes as any).follower_update.follower_ids, [303, 404]);
+  });
+
+  // Case B: Concurrent 409 returned by Zendesk on PUT -> fails with 409 and never auto-retries
+  const stateB = createBaseFollowerState();
+  stateB.putStatus = 409;
+  await setupFollowerEnv(stateB, async (client, _, calls) => {
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [404] },
+        }),
+      (err: unknown) =>
+        err instanceof ZendeskApiError &&
+        err.status === 409 &&
+        err.errorCode === "update_conflict"
+    );
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 1);
+  });
+});
+
+it("rejects non-agent/invalid followers, read-only follower_ids, email_ccs, and audience drift on read-back", async () => {
+  const state = createBaseFollowerState();
+  await setupFollowerEnv(state, async (client, _, calls) => {
+    // Reject read-only follower_ids, raw followers, email_ccs, and comments in fields
+    for (const badFields of [
+      { follower_ids: [404] },
+      { followers: [{ user_id: 404, action: "put" }] },
+      { email_ccs: [{ user_email: "alice@example.com", action: "put" }] },
+      { add_follower_ids: [] },
+    ]) {
+      await assert.rejects(() =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: badFields as any,
+        })
+      );
+    }
+    assert.equal(calls.length, 0);
+
+    // Reject end-user (customer) as follower
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [101] },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError && err.code === "INVALID_FOLLOWER_ROLE"
+    );
+
+    // Reject suspended and inactive agents
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [505] },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError && err.code === "INVALID_FOLLOWER_USER"
+    );
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [506] },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError && err.code === "INVALID_FOLLOWER_USER"
+    );
+
+    // Reject non-existent user ID
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [999999] },
+        }),
+      (err: unknown) => err instanceof ZendeskApiError && err.status === 404
+    );
+    assert.equal(calls.filter((c) => c.method === "PUT").length, 0);
+  });
+
+  // Detect silent follower drop on read-back (e.g., CCs and Followers disabled)
+  const silentDropState = createBaseFollowerState();
+  silentDropState.mutateOnPut = (s) => {
+    s.ticket.updated_at = "2026-11-11T00:05:00Z";
+    // follower_ids unchanged -> 404 was silently dropped
+  };
+  await setupFollowerEnv(silentDropState, async (client) => {
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [404] },
+        }),
+      (err: unknown) =>
+        err instanceof ZendeskApiError &&
+        err.status === 422 &&
+        err.errorCode === "follower_update_not_applied"
+    );
+  });
+
+  // Detect audience drift (e.g., existing follower dropped or email CC altered)
+  for (const [label, mutator] of [
+    [
+      "replaced existing followers",
+      (s: FollowerMockState) => {
+        s.ticket.follower_ids = [404]; // dropped 303!
+      },
+    ],
+    [
+      "modified customer email CCs",
+      (s: FollowerMockState) => {
+        s.ticket.follower_ids = [303, 404];
+        s.ticket.email_cc_ids = [202, 404];
+      },
+    ],
+    [
+      "changed requester",
+      (s: FollowerMockState) => {
+        s.ticket.follower_ids = [303, 404];
+        s.ticket.requester_id = 999;
+      },
+    ],
+    [
+      "changed assignee",
+      (s: FollowerMockState) => {
+        s.ticket.follower_ids = [303, 404];
+        s.ticket.assignee_id = 404;
+      },
+    ],
+    [
+      "changed status",
+      (s: FollowerMockState) => {
+        s.ticket.follower_ids = [303, 404];
+        s.ticket.status = "pending";
+      },
+    ],
+  ] as const) {
+    const driftState = createBaseFollowerState();
+    driftState.mutateOnPut = (s) => {
+      mutator(s);
+      s.ticket.updated_at = "2026-11-11T00:05:00Z";
+    };
+    await setupFollowerEnv(driftState, async (client) => {
+      await assert.rejects(
+        () =>
+          client.updateTicket({
+            ticket_id: 123,
+            updated_stamp: stamp,
+            fields: { add_follower_ids: [404] },
+          }),
+        (err: unknown) =>
+          err instanceof ZendeskApiError &&
+          err.status === 502 &&
+          err.errorCode === "follower_verification_mismatch",
+        `Expected verification mismatch when ${label}`
+      );
+    });
+  }
+});
+
+it("distinguishes Zendesk 403 permission and 422 validation errors on writes without leaking secrets", async () => {
+  const permState = createBaseFollowerState();
+  permState.putStatus = 403;
+  permState.putErrorBody = {
+    error: "Forbidden",
+    description: "Agent cannot edit followers with token super_secret_access_token_xyz",
+  };
+  await setupFollowerEnv(permState, async (client) => {
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [404] },
+        }),
+      (err: unknown) =>
+        err instanceof ZendeskApiError &&
+        err.status === 403 &&
+        err.errorCode === "forbidden" &&
+        /Permission denied/i.test(err.message) &&
+        !err.message.includes("super_secret_access_token_xyz") &&
+        err.message.includes("[REDACTED]")
+    );
+  });
+
+  const valState = createBaseFollowerState();
+  valState.putStatus = 422;
+  valState.putErrorBody = {
+    error: "RecordInvalid",
+    details: { followers: [{ error: "InvalidValue", description: "Followers disabled" }] },
+  };
+  await setupFollowerEnv(valState, async (client) => {
+    await assert.rejects(
+      () =>
+        client.updateTicket({
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [404] },
+        }),
+      (err: unknown) =>
+        err instanceof ZendeskApiError &&
+        err.status === 422 &&
+        err.errorCode === "validation_error" &&
+        /Followers disabled/.test(err.message)
+    );
+  });
+});
+
+it("exposes fields.add_follower_ids to refreshed MCP clients over InMemory, Streamable HTTP, and stdio", async () => {
+  const state = createBaseFollowerState();
+  await setupFollowerEnv(state, async (api, baseConfig, calls, oauthManager) => {
+    // 1. Streamable HTTP refreshed client schema + live call
+    const httpConfig = {
+      ...baseConfig,
+      transport: "http" as const,
+      httpHost: "127.0.0.1",
+      httpPort: 0,
+      httpBearerToken: "follower-schema-test-bearer-token-1234",
+    };
+    const httpServer = await startStreamableHttpServer({
+      config: httpConfig,
+      client: api,
+      logger: new SafeLogger({ level: "silent" }),
+      knownSecrets: () => oauthManager.getKnownSecrets(),
+    });
+    const addr = httpServer.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const httpClient = new Client({ name: "refreshed-http-client", version: "1.0.0" });
+    const httpTransport = new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${addr.port}/mcp`),
+      {
+        requestInit: {
+          headers: {
+            Authorization: "Bearer follower-schema-test-bearer-token-1234",
+          },
+        },
+      }
+    );
+
+    try {
+      await httpClient.connect(httpTransport);
+      const { tools } = await httpClient.listTools();
+      const updateTool = tools.find((t) => t.name === "zendesk_update_ticket_fields");
+      assert.ok(updateTool, "zendesk_update_ticket_fields must be registered");
+      const fieldsSchema = (updateTool.inputSchema as any)?.properties?.fields;
+      assert.ok(fieldsSchema?.properties?.add_follower_ids, "refreshed client must expose fields.add_follower_ids");
+      assert.equal(fieldsSchema.properties.add_follower_ids.type, "array");
+      assert.equal(fieldsSchema.properties.add_follower_ids.items.type, "integer");
+      assert.equal("follower_ids" in fieldsSchema.properties, false);
+      assert.equal("email_ccs" in fieldsSchema.properties, false);
+
+      // Call through MCP with add_follower_ids
+      const okRes = await httpClient.callTool({
+        name: "zendesk_update_ticket_fields",
+        arguments: {
+          ticket_id: 123,
+          updated_stamp: stamp,
+          fields: { add_follower_ids: [405] },
+        },
+      });
+      assert.ok(!okRes.isError);
+      const parsed = JSON.parse((okRes.content as any)[0].text);
+      assert.deepEqual(parsed.result.follower_update.added_follower_ids, [405]);
+      assert.deepEqual(parsed.result.follower_update.follower_ids, [303, 405]);
+      assert.equal(parsed.result.follower_update.audience_preserved, true);
+
+      // Calling with read-only follower_ids is rejected at MCP schema boundary
+      const badRes = await httpClient.callTool({
+        name: "zendesk_update_ticket_fields",
+        arguments: {
+          ticket_id: 123,
+          updated_stamp: parsed.result.updated_at,
+          fields: { follower_ids: [404] },
+        },
+      });
+      assert.equal(badRes.isError, true);
+      assert.equal(calls.filter((c) => c.method === "PUT").length, 1);
+    } finally {
+      await httpClient.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  });
+
+  // 2. Spawned dist/index.js over stdio with writes enabled exposes fields.add_follower_ids
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zendesk-follower-stdio-"));
+  const stdioTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.resolve(process.cwd(), "dist/index.js")],
+    env: {
+      ...process.env,
+      ZENDESK_SUBDOMAIN: "acme",
+      ZENDESK_ENABLE_WRITES: "true",
+      ZENDESK_OAUTH_SCOPES: "read tickets:write",
+      ZENDESK_OAUTH_CLIENT_ID: "zd_stdio_client",
+      ZENDESK_TOKEN_FILE: path.join(tmpDir, "tokens.json"),
+      ZENDESK_LOG_LEVEL: "error",
+    },
+    stderr: "pipe",
+  });
+  const stdioClient = new Client({ name: "refreshed-stdio-client", version: "1.0.0" });
+  try {
+    await stdioClient.connect(stdioTransport);
+    const { tools } = await stdioClient.listTools();
+    const updateTool = tools.find((t) => t.name === "zendesk_update_ticket_fields");
+    assert.ok(updateTool, "zendesk_update_ticket_fields must be exposed over stdio when writes enabled");
+    const fieldsProps = (updateTool.inputSchema as any)?.properties?.fields?.properties;
+    assert.ok(fieldsProps?.add_follower_ids, "stdio client must expose fields.add_follower_ids");
+  } finally {
+    await stdioClient.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

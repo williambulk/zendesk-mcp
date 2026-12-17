@@ -19,6 +19,14 @@ export const ticketFieldsSchema = z.strictObject({
     id,
     value: z.union([z.string().max(16000), z.number().finite(), z.boolean(), z.array(z.string()).max(100), z.null()]),
   })).max(100).optional(),
+  add_follower_ids: z
+    .array(id)
+    .min(1)
+    .max(20)
+    .optional()
+    .describe(
+      "Additive-only array of verified existing Zendesk agent/admin user IDs to add as ticket followers (mapped to Zendesk's followers: [{ user_id, action: 'put' }]). Keeps followers separate from customer email CCs, preserves existing followers, sends no public reply or internal note, and treats already-present followers as a no-op."
+    ),
 }).refine(v => Object.keys(v).length > 0, "Provide at least one field to update.")
   .refine(v => !v.custom_fields || new Set(v.custom_fields.map(f => f.id)).size === v.custom_fields.length, "Duplicate custom field IDs are not allowed.");
 

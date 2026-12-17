@@ -60,7 +60,7 @@ Configuration is read from the repository `.env`, current directory, user config
 | `zendesk_get_draft` | Retrieve a locally saved unsent draft for a ticket, with rendered preview and ready_to_send parameters. |
 | `zendesk_list_drafts` | List all locally saved unsent drafts across tickets. |
 | `zendesk_delete_draft` | Delete or discard a locally saved unsent draft for a ticket. |
-| `zendesk_update_ticket_fields` | Opt-in updates to specified fields on one existing ticket. |
+| `zendesk_update_ticket_fields` | Opt-in updates to specified fields on one existing ticket, including additive agent follower updates (`add_follower_ids`). |
 | `zendesk_reply_ticket` | Opt-in public reply or internal note under the authenticated agent's identity; optional `uploads` array and `include_signature` flag. Automatically clears local draft unless `clear_draft=false`. |
 | `zendesk_check_replies` | Poll all accessible tickets immediately and record new-comment metadata locally. |
 | `zendesk_get_reply_updates` | Read the local reply inbox for Dot, optionally with `since` and `limit`. |
@@ -82,7 +82,7 @@ Read the ticket and comments, then discover field definitions. Dropdown values u
 }
 ```
 
-Supported fields: subject, status, priority, type, assignee/group/organization, ticket form, custom status, due date, tags and custom fields. Only specified fields are submitted. **Tags replace the entire tag set**; preserve existing tags when adding one. Zendesk validates account-specific requirements and options. Closed tickets cannot be edited normally.
+Supported fields: subject, status, priority, type, assignee/group/organization, ticket form, custom status, due date, tags, custom fields, and `add_follower_ids` (additive-only verified Zendesk agent/admin user IDs mapped to Zendesk's `followers` with `action: "put"`). Only specified fields are submitted. **Tags replace the entire tag set**; preserve existing tags when adding one. `add_follower_ids` keeps followers separate from customer email CCs, preserves existing followers, treats already-present followers as a no-op, sends no comment, and reads the ticket back to confirm the follower was added without changing requester, CCs, other followers, assignee, or status. Zendesk validates account-specific requirements and options. Closed tickets cannot be edited normally.
 
 ```json
 {
@@ -162,6 +162,21 @@ SSH stdio: use `ssh -T -o BatchMode=yes user@host node /absolute/path/dist/index
 For global local Codex registration, use `codex mcp add zendesk -- /absolute/path/to/node /absolute/path/to/zendesk-mcp/dist/index.js`, then verify with `codex mcp get zendesk`. No secrets belong in the registration command; the server loads its private `.env`. Open a new session to load the configured tools. Update the registration if the Node executable or repository moves.
 
 For Streamable HTTP set `MCP_TRANSPORT=http`, `MCP_HTTP_HOST=127.0.0.1`, `MCP_HTTP_PORT=3849`, and a separate random `MCP_HTTP_BEARER_TOKEN` of at least 16 characters. Connect to `/mcp`. Generate it with `openssl rand -base64 32`; never reuse a Zendesk token. Use TLS/private network access for remote connections. `npm start` runs the selected transport.
+
+## OpenAI Native MCP Events (Push Subscriptions for Bugsy / ChatGPT Dot)
+
+The server supports OpenAI's native [MCP Events](https://developers.openai.com/plugins/build/mcp-events) specification (`events/list`, `events/subscribe`, `events/unsubscribe`) alongside all existing MCP tools, eliminating periodic polling for ChatGPT / Bugsy Dot.
+
+Supported real-time Zendesk events (delivered via Standard Webhooks HMAC-SHA256 signed HTTPS callbacks):
+- `ticket.created` — new non-agent tickets
+- `ticket.client_replied` — public end-user replies (excludes internal notes, agent comments, and initial creation duplicates)
+- `ticket.reopened` — client-driven reopens (`solved`/`closed` -> `open`, configurable `from_statuses`)
+- `ticket.assignment_changed` — agent or group assignment changes (excludes self/MCP loops)
+- `ticket.priority_changed` — priority changes with `escalated` flag and `escalated_only` filter
+
+Incoming Zendesk webhooks are received on `POST /webhooks/zendesk` (authenticated via `X-Zendesk-Webhook-Signature` + `X-Zendesk-Webhook-Signature-Timestamp` with replay protection, separate from `MCP_HTTP_BEARER_TOKEN`). Subscriptions and deduplication state persist across server restarts in `events-<subdomain>/` (`0700` dir / `0600` files) with subscriber `whsec_` signing secrets encrypted at rest (AES-256-GCM). Outbound callback verification and event delivery enforce HTTPS, DNS-rebinding-safe public-IP SSRF checks, no redirects, 256 KiB payload limits, exponential backoff retries, and automatic `410 Gone` cleanup.
+
+See [docs/mcp-events-deployment.md](docs/mcp-events-deployment.md) for full Zendesk Admin Center webhook setup, environment variables, security controls, and ChatGPT/Bugsy rescan steps.
 
 ## Verification and security
 

@@ -30,6 +30,22 @@ export interface ZendeskMcpConfig {
   httpHost: string;
   httpPort: number;
   httpBearerToken?: string;
+  enableEvents: boolean;
+  zendeskWebhookPath: string;
+  zendeskWebhookSigningSecrets: string[];
+  zendeskWebhookBearerToken?: string;
+  zendeskWebhookMaxSkewMs: number;
+  eventsStorageDir: string;
+  eventsSecretKey?: string;
+  eventsAgentUserId?: number;
+  eventsIgnoredActorIds: number[];
+  eventsIgnoredTags: string[];
+  eventsDefaultTtlMs: number;
+  eventsMinTtlMs: number;
+  eventsMaxTtlMs: number;
+  eventsDeliveryMaxAttempts: number;
+  eventsDeliveryBaseBackoffMs: number;
+  eventsSelfWriteWindowMs: number;
 }
 
 const ALLOWED_OAUTH_SCOPES = new Set([
@@ -156,6 +172,48 @@ function parseBoolean(
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
   if (["0", "false", "no", "off"].includes(normalized)) return false;
   throw new ConfigurationError(`Invalid boolean value "${rawValue}".`);
+}
+
+function parseCsvStrings(rawValue: string | undefined): string[] {
+  if (!rawValue || !rawValue.trim()) return [];
+  return rawValue
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseCsvPositiveInts(
+  rawValue: string | undefined,
+  name: string
+): number[] {
+  const parts = parseCsvStrings(rawValue);
+  const out: number[] = [];
+  for (const part of parts) {
+    const num = Number(part);
+    if (!Number.isSafeInteger(num) || num <= 0) {
+      throw new ConfigurationError(
+        `${name} must be a comma-separated list of positive integers (got "${part}").`
+      );
+    }
+    out.push(num);
+  }
+  return Array.from(new Set(out));
+}
+
+function normalizeWebhookPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith("/") || trimmed.includes("..") || trimmed.includes("//")) {
+    throw new ConfigurationError(
+      `ZENDESK_WEBHOOK_PATH must be a clean absolute path starting with "/" (got "${rawPath}").`
+    );
+  }
+  const withoutTrailing = trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+  if (withoutTrailing === "/mcp" || withoutTrailing === "/healthz") {
+    throw new ConfigurationError(
+      `ZENDESK_WEBHOOK_PATH cannot collide with reserved endpoint "${withoutTrailing}".`
+    );
+  }
+  return withoutTrailing;
 }
 
 export function loadConfig(
@@ -380,6 +438,160 @@ export function loadConfig(
     }
   }
 
+  const enableEvents =
+    overrides.enableEvents ??
+    parseBoolean(get("ZENDESK_ENABLE_EVENTS"), true);
+
+  const zendeskWebhookPath = normalizeWebhookPath(
+    overrides.zendeskWebhookPath ??
+      get("ZENDESK_WEBHOOK_PATH") ??
+      "/webhooks/zendesk"
+  );
+
+  const zendeskWebhookSigningSecrets =
+    overrides.zendeskWebhookSigningSecrets ??
+    parseCsvStrings(get("ZENDESK_WEBHOOK_SIGNING_SECRET"));
+
+  const zendeskWebhookBearerToken =
+    (
+      overrides.zendeskWebhookBearerToken ??
+      get("ZENDESK_WEBHOOK_BEARER_TOKEN") ??
+      ""
+    ).trim() || undefined;
+
+  if (zendeskWebhookBearerToken && zendeskWebhookBearerToken.length < 16) {
+    throw new ConfigurationError(
+      "ZENDESK_WEBHOOK_BEARER_TOKEN must be at least 16 characters when configured."
+    );
+  }
+
+  if (
+    zendeskWebhookBearerToken &&
+    httpBearerToken &&
+    zendeskWebhookBearerToken === httpBearerToken
+  ) {
+    throw new ConfigurationError(
+      "ZENDESK_WEBHOOK_BEARER_TOKEN must be distinct from MCP_HTTP_BEARER_TOKEN."
+    );
+  }
+
+  const zendeskWebhookMaxSkewMs =
+    overrides.zendeskWebhookMaxSkewMs ??
+    parseBoundedInt(
+      get("ZENDESK_WEBHOOK_MAX_SKEW_MS"),
+      5 * 60 * 1000,
+      5_000,
+      3_600_000,
+      "ZENDESK_WEBHOOK_MAX_SKEW_MS"
+    );
+
+  const defaultEventsDir = path.join(
+    path.dirname(tokenFilePath),
+    `events-${subdomain}`
+  );
+  const rawEventsDir =
+    overrides.eventsStorageDir ??
+    get("ZENDESK_EVENTS_STORAGE_DIR") ??
+    defaultEventsDir;
+  const eventsStorageDir = path.resolve(
+    rawEventsDir.startsWith("~/")
+      ? path.join(os.homedir(), rawEventsDir.slice(2))
+      : rawEventsDir
+  );
+
+  const eventsSecretKey =
+    (
+      overrides.eventsSecretKey ??
+      get("ZENDESK_EVENTS_SECRET_KEY") ??
+      ""
+    ).trim() || undefined;
+
+  const rawAgentUserId = get("ZENDESK_EVENTS_AGENT_USER_ID");
+  const eventsAgentUserId =
+    overrides.eventsAgentUserId ??
+    (rawAgentUserId && rawAgentUserId.trim() !== ""
+      ? parseBoundedInt(
+          rawAgentUserId,
+          0,
+          1,
+          Number.MAX_SAFE_INTEGER,
+          "ZENDESK_EVENTS_AGENT_USER_ID"
+        )
+      : undefined);
+
+  const eventsIgnoredActorIds =
+    overrides.eventsIgnoredActorIds ??
+    parseCsvPositiveInts(
+      get("ZENDESK_EVENTS_IGNORED_ACTOR_IDS"),
+      "ZENDESK_EVENTS_IGNORED_ACTOR_IDS"
+    );
+
+  const eventsIgnoredTags =
+    overrides.eventsIgnoredTags ??
+    parseCsvStrings(get("ZENDESK_EVENTS_IGNORED_TAGS")).map((t) =>
+      t.toLowerCase()
+    );
+
+  const eventsMinTtlMs =
+    overrides.eventsMinTtlMs ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_MIN_TTL_MS"),
+      5 * 60 * 1000,
+      1_000,
+      86_400_000,
+      "ZENDESK_EVENTS_MIN_TTL_MS"
+    );
+
+  const eventsMaxTtlMs =
+    overrides.eventsMaxTtlMs ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_MAX_TTL_MS"),
+      30 * 24 * 60 * 60 * 1000,
+      eventsMinTtlMs,
+      365 * 24 * 60 * 60 * 1000,
+      "ZENDESK_EVENTS_MAX_TTL_MS"
+    );
+
+  const eventsDefaultTtlMs =
+    overrides.eventsDefaultTtlMs ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_DEFAULT_TTL_MS"),
+      24 * 60 * 60 * 1000,
+      eventsMinTtlMs,
+      eventsMaxTtlMs,
+      "ZENDESK_EVENTS_DEFAULT_TTL_MS"
+    );
+
+  const eventsDeliveryMaxAttempts =
+    overrides.eventsDeliveryMaxAttempts ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_DELIVERY_MAX_ATTEMPTS"),
+      5,
+      1,
+      10,
+      "ZENDESK_EVENTS_DELIVERY_MAX_ATTEMPTS"
+    );
+
+  const eventsDeliveryBaseBackoffMs =
+    overrides.eventsDeliveryBaseBackoffMs ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_DELIVERY_BASE_BACKOFF_MS"),
+      1000,
+      10,
+      60_000,
+      "ZENDESK_EVENTS_DELIVERY_BASE_BACKOFF_MS"
+    );
+
+  const eventsSelfWriteWindowMs =
+    overrides.eventsSelfWriteWindowMs ??
+    parseBoundedInt(
+      get("ZENDESK_EVENTS_SELF_WRITE_WINDOW_MS"),
+      60_000,
+      1_000,
+      600_000,
+      "ZENDESK_EVENTS_SELF_WRITE_WINDOW_MS"
+    );
+
   return {
     subdomain,
     oauthClientId,
@@ -401,5 +613,21 @@ export function loadConfig(
     httpHost,
     httpPort,
     httpBearerToken,
+    enableEvents,
+    zendeskWebhookPath,
+    zendeskWebhookSigningSecrets,
+    zendeskWebhookBearerToken,
+    zendeskWebhookMaxSkewMs,
+    eventsStorageDir,
+    eventsSecretKey,
+    eventsAgentUserId,
+    eventsIgnoredActorIds,
+    eventsIgnoredTags,
+    eventsDefaultTtlMs,
+    eventsMinTtlMs,
+    eventsMaxTtlMs,
+    eventsDeliveryMaxAttempts,
+    eventsDeliveryBaseBackoffMs,
+    eventsSelfWriteWindowMs,
   };
 }

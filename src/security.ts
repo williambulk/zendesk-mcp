@@ -411,12 +411,14 @@ export function inspectAttachmentUrl(
 }
 
 const SECRET_JSON_KEY_PATTERN =
-  /("(?:access_token|refresh_token|client_secret|code|code_verifier|authorization|bearer)"\s*:\s*")([^"]*)(")/gi;
+  /("(?:access_token|refresh_token|client_secret|code|code_verifier|authorization|bearer|secret|signing_secret|webhook_secret)"\s*:\s*")([^"]*)(")/gi;
 
 const SECRET_QUERY_PARAM_PATTERN =
   /([?&](?:access_token|refresh_token|client_secret|code|code_verifier|token)=)([^&#\s"']+)/gi;
 
 const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi;
+
+const WEBHOOK_SECRET_PATTERN = /\bwhsec_[A-Za-z0-9+/=_-]{8,}\b/g;
 
 /**
  * Redacts sensitive tokens, secrets, and authorization values from any string before logging or surfacing errors.
@@ -429,7 +431,8 @@ export function redactSecrets(
   let output = text
     .replace(SECRET_JSON_KEY_PATTERN, "$1[REDACTED]$3")
     .replace(SECRET_QUERY_PARAM_PATTERN, "$1[REDACTED]")
-    .replace(BEARER_TOKEN_PATTERN, "$1[REDACTED]");
+    .replace(BEARER_TOKEN_PATTERN, "$1[REDACTED]")
+    .replace(WEBHOOK_SECRET_PATTERN, "whsec_[REDACTED]");
 
   for (const secret of knownSecrets) {
     if (secret && secret.trim().length >= 4) {

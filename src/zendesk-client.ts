@@ -242,6 +242,7 @@ export interface NormalizedUserResult {
     email: string | null;
     role: string | null;
     active: boolean;
+    suspended?: boolean;
     verified: boolean;
     organization_id: number | null;
     default_group_id: number | null;
@@ -253,6 +254,48 @@ export interface NormalizedUserResult {
   };
   fetch_time: string;
   rate_limit?: RateLimitMetadata;
+}
+
+export interface FollowerUpdateVerification {
+  requested_follower_ids: number[];
+  added_follower_ids: number[];
+  already_following_ids: number[];
+  follower_ids: number[];
+  verified_followers: Array<{
+    id: number;
+    name: string;
+    role: string | null;
+  }>;
+  read_back_verified: boolean;
+  audience_preserved: boolean;
+  preserved_checks: {
+    requester_unchanged: boolean;
+    email_ccs_unchanged: boolean;
+    other_followers_unchanged: boolean;
+    assignee_unchanged: boolean;
+    status_unchanged: boolean;
+  };
+}
+
+function timestampsMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const parsedA = Date.parse(a);
+  const parsedB = Date.parse(b);
+  return (
+    Number.isFinite(parsedA) &&
+    Number.isFinite(parsedB) &&
+    parsedA === parsedB
+  );
+}
+
+function sameNumericSet(a: readonly number[], b: readonly number[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const value of setA) {
+    if (!setB.has(value)) return false;
+  }
+  return true;
 }
 
 export interface NormalizedReplyPreviewResult {
@@ -380,7 +423,218 @@ export class ZendeskApiClient {
 
   public async updateTicket(input: TicketUpdateInput) {
     const args = updateTicketSchema.parse(input);
-    return this.putTicket(args.ticket_id, { ...args.fields, safe_update: true, updated_stamp: args.updated_stamp });
+    const { add_follower_ids: rawAddFollowerIds, ...otherFields } = args.fields;
+
+    if (!rawAddFollowerIds) {
+      return this.putTicket(args.ticket_id, {
+        ...otherFields,
+        safe_update: true,
+        updated_stamp: args.updated_stamp,
+      });
+    }
+
+    this.requireWrites();
+    const ticketId = parseTicketIdentifier(args.ticket_id, this.config.subdomain);
+    const uniqueFollowerIds = Array.from(new Set(rawAddFollowerIds));
+
+    // Read current ticket state before mutating so we can enforce optimistic concurrency,
+    // treat already-present followers as a no-op, and verify audience preservation on read-back.
+    const beforeTicketResult = await this.getTicket(ticketId, {
+      resolveCustomFields: false,
+    });
+    const beforeTicket = beforeTicketResult.ticket;
+
+    if (
+      beforeTicket.updated_at &&
+      !timestampsMatch(beforeTicket.updated_at, args.updated_stamp)
+    ) {
+      throw new ZendeskApiError(
+        409,
+        "Ticket changed since it was reviewed. Read the latest ticket and comments before submitting a new update.",
+        { errorCode: "update_conflict" }
+      );
+    }
+
+    // Verify every requested follower ID belongs to an existing active, non-suspended Zendesk agent or admin.
+    const verifiedFollowers: Array<{
+      id: number;
+      name: string;
+      role: string | null;
+    }> = [];
+    for (const followerId of uniqueFollowerIds) {
+      const { user } = await this.getUser(followerId);
+      if (!user.active || user.suspended) {
+        throw new PolicyViolationError(
+          "INVALID_FOLLOWER_USER",
+          `Zendesk user #${followerId} is inactive or suspended and cannot be added as a ticket follower.`
+        );
+      }
+      if (user.role !== "agent" && user.role !== "admin") {
+        throw new PolicyViolationError(
+          "INVALID_FOLLOWER_ROLE",
+          `Zendesk user #${followerId} has role "${user.role ?? "unknown"}" and cannot be added as a ticket follower. Ticket followers must be existing Zendesk agents or admins (separate from customer email CCs).`
+        );
+      }
+      verifiedFollowers.push({
+        id: user.id,
+        name: user.name,
+        role: user.role,
+      });
+    }
+
+    const existingFollowerSet = new Set(beforeTicket.follower_ids);
+    const alreadyFollowingIds = uniqueFollowerIds.filter((fid) =>
+      existingFollowerSet.has(fid)
+    );
+    const toAddFollowerIds = uniqueFollowerIds.filter(
+      (fid) => !existingFollowerSet.has(fid)
+    );
+    const hasOtherFields = Object.keys(otherFields).length > 0;
+
+    if (toAddFollowerIds.length === 0 && !hasOtherFields) {
+      const followerUpdate: FollowerUpdateVerification = {
+        requested_follower_ids: uniqueFollowerIds,
+        added_follower_ids: [],
+        already_following_ids: alreadyFollowingIds,
+        follower_ids: beforeTicket.follower_ids,
+        verified_followers: verifiedFollowers,
+        read_back_verified: false,
+        audience_preserved: true,
+        preserved_checks: {
+          requester_unchanged: true,
+          email_ccs_unchanged: true,
+          other_followers_unchanged: true,
+          assignee_unchanged: true,
+          status_unchanged: true,
+        },
+      };
+      return {
+        ticket_id: beforeTicket.id,
+        updated_at: beforeTicket.updated_at,
+        status: beforeTicket.status,
+        noop: true,
+        follower_update: followerUpdate,
+        fetch_time: beforeTicketResult.fetch_time,
+      };
+    }
+
+    const payload: Record<string, unknown> = {
+      ...otherFields,
+      safe_update: true,
+      updated_stamp: args.updated_stamp,
+      ...(toAddFollowerIds.length > 0
+        ? {
+            followers: toAddFollowerIds.map((user_id) => ({
+              user_id,
+              action: "put" as const,
+            })),
+          }
+        : {}),
+    };
+
+    const putResult = await this.putTicket(ticketId, payload);
+
+    // Read ticket back to confirm the follower was added and requester, CCs, other followers,
+    // assignee, and status did not unexpectedly change.
+    const afterTicketResult = await this.getTicket(ticketId, {
+      resolveCustomFields: false,
+    });
+    const afterTicket = afterTicketResult.ticket;
+    const afterFollowerSet = new Set(afterTicket.follower_ids);
+
+    const missingAddedFollowers = toAddFollowerIds.filter(
+      (fid) => !afterFollowerSet.has(fid)
+    );
+    if (missingAddedFollowers.length > 0) {
+      throw new ZendeskApiError(
+        422,
+        `Zendesk accepted the update request, but follower ID(s) [${missingAddedFollowers.join(", ")}] were not present on ticket #${ticketId} upon read-back. Verify that CCs and Followers is enabled in Zendesk Admin Center and that the service account has permission to add followers.`,
+        { errorCode: "follower_update_not_applied" }
+      );
+    }
+
+    const expectedFollowerSet = new Set([
+      ...beforeTicket.follower_ids,
+      ...toAddFollowerIds,
+    ]);
+    const otherFollowersUnchanged =
+      beforeTicket.follower_ids.every((fid) => afterFollowerSet.has(fid)) &&
+      afterTicket.follower_ids.every((fid) => expectedFollowerSet.has(fid));
+
+    const requesterUnchanged =
+      afterTicket.requester_id === beforeTicket.requester_id;
+    const emailCcsUnchanged = sameNumericSet(
+      afterTicket.email_cc_ids,
+      beforeTicket.email_cc_ids
+    );
+    const assigneeUnchanged =
+      otherFields.assignee_id !== undefined
+        ? afterTicket.assignee_id === otherFields.assignee_id
+        : afterTicket.assignee_id === beforeTicket.assignee_id;
+    const statusUnchanged =
+      otherFields.status !== undefined
+        ? afterTicket.status === otherFields.status
+        : afterTicket.status === beforeTicket.status;
+
+    const unexpectedChanges: string[] = [];
+    if (!requesterUnchanged) {
+      unexpectedChanges.push(
+        `requester_id (${String(beforeTicket.requester_id)} -> ${String(afterTicket.requester_id)})`
+      );
+    }
+    if (!emailCcsUnchanged) {
+      unexpectedChanges.push(
+        `email_cc_ids ([${beforeTicket.email_cc_ids.join(",")}] -> [${afterTicket.email_cc_ids.join(",")}])`
+      );
+    }
+    if (!otherFollowersUnchanged) {
+      unexpectedChanges.push(
+        `other_followers ([${beforeTicket.follower_ids.join(",")}] -> [${afterTicket.follower_ids.join(",")}])`
+      );
+    }
+    if (!assigneeUnchanged) {
+      unexpectedChanges.push(
+        `assignee_id (${String(beforeTicket.assignee_id)} -> ${String(afterTicket.assignee_id)})`
+      );
+    }
+    if (!statusUnchanged) {
+      unexpectedChanges.push(
+        `status (${beforeTicket.status} -> ${afterTicket.status})`
+      );
+    }
+
+    if (unexpectedChanges.length > 0) {
+      throw new ZendeskApiError(
+        502,
+        `Ticket #${ticketId} read-back verification failed after follower update; unexpected changes detected: ${unexpectedChanges.join("; ")}.`,
+        { errorCode: "follower_verification_mismatch" }
+      );
+    }
+
+    const followerUpdate: FollowerUpdateVerification = {
+      requested_follower_ids: uniqueFollowerIds,
+      added_follower_ids: toAddFollowerIds,
+      already_following_ids: alreadyFollowingIds,
+      follower_ids: afterTicket.follower_ids,
+      verified_followers: verifiedFollowers,
+      read_back_verified: true,
+      audience_preserved: true,
+      preserved_checks: {
+        requester_unchanged: requesterUnchanged,
+        email_ccs_unchanged: emailCcsUnchanged,
+        other_followers_unchanged: otherFollowersUnchanged,
+        assignee_unchanged: assigneeUnchanged,
+        status_unchanged: statusUnchanged,
+      },
+    };
+
+    return {
+      ...putResult,
+      updated_at: afterTicket.updated_at || putResult.updated_at,
+      status: afterTicket.status || putResult.status,
+      noop: false,
+      follower_update: followerUpdate,
+    };
   }
 
   public async previewTicketReply(
@@ -650,13 +904,58 @@ export class ZendeskApiClient {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({ ticket }),
       });
-      if (response.status === 409) throw new ZendeskApiError(409, "Ticket changed since it was reviewed. Read the latest ticket and comments before submitting a new update.", { errorCode: "update_conflict" });
-      if (!response.ok) throw new ZendeskApiError(response.status, `Ticket update returned HTTP ${response.status}. No automatic retry was made. For 5xx or redirects, verify the ticket and comments before resubmitting.`, { errorCode: `http_${response.status}` });
+      const rateLimit = parseRateLimitHeaders(response.headers);
+      if (response.status === 409) {
+        throw new ZendeskApiError(
+          409,
+          "Ticket changed since it was reviewed. Read the latest ticket and comments before submitting a new update.",
+          { errorCode: "update_conflict", rateLimit }
+        );
+      }
+      if (!response.ok) {
+        let rawBody = "";
+        try {
+          rawBody = await response.text();
+        } catch {
+          rawBody = "";
+        }
+        const safeSnippet = redactSecrets(
+          rawBody.slice(0, 400),
+          this.oauthManager.getKnownSecrets()
+        ).trim();
+        const detailsSuffix = safeSnippet ? ` Details: ${safeSnippet}` : "";
+
+        if (response.status === 401) {
+          throw new ReauthorizationRequiredError(
+            "http_401_write",
+            `Zendesk API returned 401 Unauthorized updating ticket #${id}. No automatic retry was made. Run 'npm run auth' to reauthorize.${detailsSuffix}`
+          );
+        }
+        if (response.status === 403) {
+          throw new ZendeskApiError(
+            403,
+            `Permission denied (HTTP 403) updating ticket #${id}. Verify your Zendesk agent role/permissions and OAuth scope ('tickets:write'). No automatic retry was made.${detailsSuffix}`,
+            { errorCode: "forbidden", rateLimit }
+          );
+        }
+        if (response.status === 422) {
+          throw new ZendeskApiError(
+            422,
+            `Zendesk validation error (HTTP 422) updating ticket #${id}. No automatic retry was made.${detailsSuffix}`,
+            { errorCode: "validation_error", rateLimit }
+          );
+        }
+        throw new ZendeskApiError(
+          response.status,
+          `Ticket update returned HTTP ${response.status}. No automatic retry was made. For 5xx or redirects, verify the ticket and comments before resubmitting.${detailsSuffix}`,
+          { errorCode: `http_${response.status}`, rateLimit }
+        );
+      }
       const data = await response.json() as { ticket?: { id: number; updated_at: string; status: string }; audit?: { id: number } };
       if (data.ticket?.id !== id) throw new Error("Unexpected update response");
       return { ticket_id: id, updated_at: data.ticket.updated_at, status: data.ticket.status, audit_id: data.audit?.id, fetch_time: new Date().toISOString() };
     } catch (err) {
-      if (err instanceof ZendeskApiError) throw err;
+      if (err instanceof ZendeskApiError || err instanceof ReauthorizationRequiredError) throw err;
       throw new ZendeskApiError(0, "Ticket update outcome is unknown. Read the ticket and comments before retrying to avoid duplicate replies.", { errorCode: "write_outcome_unknown" });
     } finally { clearTimeout(timeout); release(); }
   }
@@ -1165,6 +1464,7 @@ export class ZendeskApiClient {
         email: typeof rawUser.email === "string" ? rawUser.email : null,
         role: typeof rawUser.role === "string" ? rawUser.role : null,
         active: rawUser.active !== false,
+        suspended: rawUser.suspended === true,
         verified: Boolean(rawUser.verified),
         organization_id:
           typeof rawUser.organization_id === "number"
